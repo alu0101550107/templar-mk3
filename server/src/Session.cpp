@@ -9,12 +9,11 @@ namespace templar::server {
 using namespace templar::proto;
 namespace asio = boost::asio;
 
-Session::Session(SslStream socket, Router& router)
-    : socket_(std::move(socket)), router_(router), preAuthTimer_(socket_.get_executor()) {
-  boost::system::error_code ec;
-  auto endpoint = socket_.lowest_layer().remote_endpoint(ec);
-  remoteAddress_ = ec ? "desconocida" : endpoint.address().to_string();
-}
+Session::Session(SslStream socket, Router& router, std::string remoteAddress)
+    : socket_(std::move(socket)),
+      router_(router),
+      remoteAddress_(std::move(remoteAddress)),
+      preAuthTimer_(socket_.get_executor()) {}
 
 void Session::start() {
   preAuthTimer_.expires_after(kPreAuthTimeout);

@@ -7,7 +7,9 @@
 #include <filesystem>
 #include <iostream>
 #include <memory>
+#include <string>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #include "BlobStore.hpp"
@@ -89,6 +91,88 @@ void printCertificateFingerprint(const std::filesystem::path& certPath) {
   std::system(cmd.c_str());
 }
 
+// Tiempo maximo para completar el handshake TLS desde que se acepta el TCP.
+// Es un limite TOTAL, no de inactividad: un cliente que vaya mandando bytes
+// sueltos tampoco puede alargarlo. A partir de ahi toma el relevo
+// Session::kPreAuthTimeout.
+constexpr std::chrono::seconds kHandshakeTimeout{10};
+
+// Plaza ya concedida por Router::tryRegisterConnection(). La devuelve al
+// destruirse, sea cual sea el motivo (handshake fallido, caducado o una
+// excepcion), salvo que se llame a release() porque la Session ya se hizo
+// cargo de ella (la devuelve en Router::onDisconnect).
+class ConnectionSlot {
+ public:
+  ConnectionSlot(Router& router, std::string ip) : router_(&router), ip_(std::move(ip)) {}
+  ConnectionSlot(ConnectionSlot&& other) noexcept
+      : router_(std::exchange(other.router_, nullptr)), ip_(std::move(other.ip_)) {}
+  ConnectionSlot(const ConnectionSlot&) = delete;
+  ConnectionSlot& operator=(const ConnectionSlot&) = delete;
+  ConnectionSlot& operator=(ConnectionSlot&&) = delete;
+  ~ConnectionSlot() {
+    if (router_) router_->unregisterConnection(ip_);
+  }
+
+  void release() { router_ = nullptr; }
+  const std::string& ip() const { return ip_; }
+
+ private:
+  Router* router_;
+  std::string ip_;
+};
+
+// Handshake TLS y creacion de la Session de UNA conexion. Corre en su propia
+// corrutina, sobre el strand del socket, para que un cliente lento o mudo no
+// impida a listener() seguir aceptando a los demas.
+asio::awaitable<void> handleConnection(tcp::socket socket, asio::ssl::context& sslContext,
+                                       Router& router, ConnectionSlot slot) {
+  try {
+    asio::ssl::stream<tcp::socket> sslSocket(std::move(socket), sslContext);
+
+    // El handler del timer puede estar ya encolado cuando el handshake
+    // termina, y entonces cancel() no lo detiene: por eso comprueba este
+    // estado compartido antes de tocar sslSocket, que para entonces ya se
+    // habra movido a la Session. Todo corre en el mismo strand, sin mutex.
+    enum class State { Pending, Finished, TimedOut };
+    auto state = std::make_shared<State>(State::Pending);
+    asio::steady_timer timer(sslSocket.get_executor());
+    timer.expires_after(kHandshakeTimeout);
+    timer.async_wait([state, &sslSocket](boost::system::error_code ec) {
+      if (ec || *state != State::Pending) return;
+      *state = State::TimedOut;
+      boost::system::error_code closeEc;
+      sslSocket.lowest_layer().close(closeEc);
+    });
+
+    boost::system::error_code handshakeEc;
+    try {
+      co_await sslSocket.async_handshake(asio::ssl::stream_base::server,
+                                         asio::redirect_error(asio::use_awaitable, handshakeEc));
+    } catch (...) {
+      *state = State::Finished;
+      throw;
+    }
+    if (*state == State::TimedOut) {
+      std::cerr << "[Servidor] Handshake TLS caducado con " << slot.ip() << ", conexion cerrada.\n";
+      co_return;
+    }
+    *state = State::Finished;
+    timer.cancel();
+
+    if (handshakeEc) {
+      std::cerr << "[Servidor] Fallo el handshake TLS con " << slot.ip() << ": "
+                << handshakeEc.message() << "\n";
+      co_return;
+    }
+
+    std::make_shared<Session>(std::move(sslSocket), router, slot.ip())->start();
+    slot.release();
+  } catch (const std::exception& e) {
+    std::cerr << "[Servidor] Error preparando la conexion de " << slot.ip() << ": " << e.what()
+              << "\n";
+  }
+}
+
 asio::awaitable<void> listener(tcp::acceptor acceptor, asio::io_context& ioContext,
                                asio::ssl::context& sslContext, Router& router) {
   for (;;) {
@@ -146,18 +230,10 @@ asio::awaitable<void> listener(tcp::acceptor acceptor, asio::io_context& ioConte
       continue;
     }
 
-    asio::ssl::stream<tcp::socket> sslSocket(std::move(socket), sslContext);
-    boost::system::error_code handshakeEc;
-    co_await sslSocket.async_handshake(asio::ssl::stream_base::server,
-                                       asio::redirect_error(asio::use_awaitable, handshakeEc));
-    if (handshakeEc) {
-      std::cerr << "[Servidor] Fallo el handshake TLS con " << ip << ": " << handshakeEc.message()
-                << "\n";
-      router.unregisterConnection(ip);
-      continue;
-    }
-
-    std::make_shared<Session>(std::move(sslSocket), router)->start();
+    ConnectionSlot slot(router, ip);
+    asio::co_spawn(strand,
+                   handleConnection(std::move(socket), sslContext, router, std::move(slot)),
+                   asio::detached);
   }
 }
 

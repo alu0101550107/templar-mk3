@@ -15,7 +15,7 @@ namespace templar::server {
 class Router;
 
 // Una conexión TLS con un cliente (el handshake ya se completo en
-// listener(), antes de construir el Session). El socket se crea sobre un
+// handleConnection(), antes de construir el Session). El socket se crea sobre un
 // boost::asio::strand propio (asignado en el accept), así que todas las
 // lecturas/escrituras de esta sesión quedan serializadas automáticamente sin
 // necesidad de mutex, incluso si el io_context corre en un pool de hilos.
@@ -23,7 +23,7 @@ class Session : public std::enable_shared_from_this<Session> {
  public:
   using SslStream = boost::asio::ssl::stream<boost::asio::ip::tcp::socket>;
 
-  Session(SslStream socket, Router& router);
+  Session(SslStream socket, Router& router, std::string remoteAddress);
 
   void start();
 
@@ -41,9 +41,10 @@ class Session : public std::enable_shared_from_this<Session> {
   const std::string& username() const { return username_; }
   bool isLoggedIn() const { return !username_.empty(); }
 
-  // Direccion IP del peer, capturada una vez al construir la sesion (antes
-  // de que el socket pueda cerrarse) -- se usa para el limite de intentos
-  // de login. "desconocida" si por lo que sea no se pudo leer.
+  // Direccion IP del peer, leida en listener() al aceptar -- se usa para el
+  // limite de intentos de login y para devolver la plaza en el recuento de
+  // conexiones por IP. No se vuelve a leer del socket a proposito: si el
+  // peer ya hubiera cerrado fallaria, y se liberaria la plaza de otra clave.
   const std::string& remoteAddress() const { return remoteAddress_; }
 
  private:

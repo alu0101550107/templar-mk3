@@ -185,14 +185,21 @@ como en el login -- basta con contar CUALQUIER intento (`registerAttemptsByIp_`)
 en una ventana deslizante de 60 minutos, sin timer de bloqueo aparte. Al
 quinto intento desde la misma IP en esa hora, el sexto se rechaza.
 
-### Conexiones concurrentes y timeout pre-autenticacion
+### Conexiones concurrentes y timeouts de handshake y pre-autenticacion
 
 `Router::tryRegisterConnection(ip)`/`unregisterConnection(ip)` llevan la
 cuenta de cuantas conexiones tiene abiertas cada IP a la vez
 (`connectionsByIp_`, tope 20) -- `listener()` (`main.cpp`) lo comprueba
 justo despues del `accept()`, ANTES del handshake TLS, para rechazar lo
-mas barato posible. `Router::onDisconnect` decrementa el contador siempre,
-sea cual sea el motivo de la desconexion.
+mas barato posible. Mientras dura el handshake la plaza es de un
+`ConnectionSlot` (RAII, `main.cpp`), que la devuelve si falla, caduca o
+lanza una excepcion; despues pasa a la `Session`, y `Router::onDisconnect`
+decrementa el contador siempre, sea cual sea el motivo de la desconexion.
+
+El handshake TLS corre en una corrutina propia por conexion
+(`handleConnection()`), no en el bucle de `listener()`: un cliente que abre
+el TCP y no manda nada no impide aceptar a los demas, y se le cierra el
+socket a los 10 segundos (`kHandshakeTimeout`, limite total).
 
 Aparte, cada `Session` tiene su propio `preAuthTimer_`
 (`Session.hpp`/`.cpp`): si una conexion completa el handshake TLS pero
@@ -237,7 +244,7 @@ frecuencia, tamaños de mensaje) o inyectar/alterar bytes en transito.
 
 `main.cpp` envuelve el `tcp::socket` aceptado en un
 `asio::ssl::stream<tcp::socket>` y hace el *handshake* TLS antes de crear el
-`Session` (`listener()`, `main.cpp`). `Session` en si apenas cambia: como
+`Session` (`handleConnection()`, `main.cpp`). `Session` en si apenas cambia: como
 `ssl::stream` implementa la misma interfaz de lectura/escritura asincrona
 que un socket normal, `async_read_some`/`async_write` funcionan igual --
 solo el tipo del socket cambia (`Session::SslStream`), y un par de sitios
