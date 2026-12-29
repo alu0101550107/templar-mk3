@@ -13,8 +13,8 @@ Popup {
 
     signal emojiSelected(string emoji)
 
-    width: 320
-    height: 260
+    width: Math.min(parent ? parent.width - 16 : 360, 400)
+    height: 320
     modal: false
     focus: true
     closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
@@ -23,7 +23,6 @@ Popup {
         color: theme.background
         border.color: theme.accent
         border.width: 1
-        radius: 4
     }
 
     // Mismo set curado y mismo orden que kCategories en EmojiPicker.cpp.
@@ -53,7 +52,7 @@ Popup {
                 TabButton {
                     id: tabButton
                     text: modelData.title
-                    font.family: "JetBrains Mono"
+                    font.family: theme.fontFamily
                     font.pixelSize: 10
                     contentItem: Text {
                         text: tabButton.text
@@ -88,25 +87,24 @@ Popup {
                 GridView {
                     Layout.fillWidth: true
                     Layout.fillHeight: true
-                    cellWidth: 36
-                    cellHeight: 36
+                    cellWidth: 46
+                    cellHeight: 46
                     clip: true
                     model: modelData.emojis
 
                     delegate: ItemDelegate {
-                        width: 36
-                        height: 36
+                        width: 46
+                        height: 46
 
                         contentItem: Text {
                             text: modelData
-                            font.pixelSize: 20
+                            font.pixelSize: 26
                             horizontalAlignment: Text.AlignHCenter
                             verticalAlignment: Text.AlignVCenter
                         }
                         background: Rectangle {
                             color: parent.hovered || parent.down ? theme.accent : "transparent"
                             opacity: 0.3
-                            radius: 4
                         }
                         onClicked: {
                             popup.emojiSelected(modelData)

@@ -2,11 +2,13 @@
 
 #include <sodium.h>
 
+#include <QClipboard>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QNetworkInformation>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
@@ -17,6 +19,7 @@
 #include <QtCore/qcoreapplication_platform.h>
 #endif
 
+#include "AttachmentLink.hpp"
 #include "DebugLog.hpp"
 #include "templar/Wire.hpp"
 #include "templar/crypto/Identity.hpp"
@@ -27,6 +30,8 @@ using namespace templar::proto;
 using templar::client::DecodedPayload;
 using templar::client::LocalStore;
 using templar::client::MessagePayload;
+using templar::client::OutboundMessage;
+using templar::client::OutboundQueue;
 using templar::client::PayloadKind;
 using templar::client::PersistedIdentity;
 using templar::client::UnlockResult;
@@ -41,6 +46,14 @@ constexpr size_t kOneTimePrekeyTarget = 20;
 // escritorio -- ver el comentario de OutgoingTransfer en el .hpp.
 constexpr quint64 kMaxFileSize = 200ull * 1024 * 1024;
 constexpr qint64 kFileChunkSize = 64 * 1024;
+// Lo que se deja acumular sin salir: sin tope, un archivo de 200 MB por datos
+// moviles acababa entero en memoria.
+constexpr qint64 kMaxPendingUploadBytes = 2 * 1024 * 1024;
+
+// Espera antes de cada intento de reconexion; el ultimo valor se repite.
+constexpr int kReconnectDelaysMs[] = {1000, 2000, 5000, 10000, 30000, 60000};
+// Lo que se espera la respuesta a una comprobacion de conexion viva.
+constexpr int kProbeTimeoutMs = 8000;
 
 // Mismo truco que onFileMetaReceived en el escritorio: si el nombre ya
 // existe en el destino, se le anade " (1)", " (2)", etc. antes de la
@@ -97,6 +110,63 @@ ClientController::ClientController(QObject* parent) : QObject(parent) {
   connect(&net_, &templar::client::NetworkManager::frameReceived, this,
          &ClientController::onFrameReceived);
 
+  connect(&net_, &templar::client::NetworkManager::certificateNeedsTrust, this,
+          &ClientController::onCertificateNeedsTrust);
+
+  outbox_.onSent = [this](const OutboundMessage& m) {
+    if (!m.ownLineText.isEmpty()) {
+      logChat(m.peer, /*Own=*/1, username(), m.ownLineText, /*rawHtml=*/false,
+              /*persistText=*/QString(), /*timestamp=*/0, m.replyToSender, m.replyToText);
+    }
+    trySaveSession(m.peer);
+  };
+  outbox_.onFailed = [this](const OutboundMessage& m, OutboundQueue::Failure failure,
+                            const QString& detail) {
+    const QString peer = QString::fromStdString(m.peer);
+    switch (failure) {
+      case OutboundQueue::Failure::BadSignature:
+        setErrorText(tr("El bundle de '%1' tiene una firma invalida -- posible "
+                        "intermediario. Mensaje NO enviado.")
+                         .arg(peer));
+        break;
+      case OutboundQueue::Failure::BadBundle:
+        setErrorText(tr("Bundle de prekeys con tamano invalido, se descarta."));
+        break;
+      case OutboundQueue::Failure::ServerError:
+        setErrorText(tr("No se pudo iniciar conversacion: %1").arg(detail));
+        break;
+      case OutboundQueue::Failure::CryptoError:
+        setErrorText(tr("No se pudo cifrar un mensaje para '%1': %2").arg(peer, detail));
+        break;
+    }
+  };
+
+  reconnectTimer_.setSingleShot(true);
+  connect(&reconnectTimer_, &QTimer::timeout, this, &ClientController::reconnectNow);
+  probeTimer_.setSingleShot(true);
+  probeTimer_.setInterval(kProbeTimeoutMs);
+  connect(&probeTimer_, &QTimer::timeout, this, [this] {
+    net_.dropConnection();
+    beginReconnect();
+  });
+
+  // Al volver la red o cambiar de wifi a datos, no esperar al siguiente
+  // intento ni a que caduque el keepalive.
+  if (QNetworkInformation::loadDefaultBackend()) {
+    auto* info = QNetworkInformation::instance();
+    connect(info, &QNetworkInformation::reachabilityChanged, this,
+            [this](QNetworkInformation::Reachability r) {
+              if (r == QNetworkInformation::Reachability::Online) checkConnectionNow();
+            });
+    connect(info, &QNetworkInformation::transportMediumChanged, this,
+            &ClientController::checkConnectionNow);
+  }
+#ifndef Q_OS_ANDROID
+  connect(qGuiApp, &QGuiApplication::applicationStateChanged, this, [this](Qt::ApplicationState st) {
+    if (st == Qt::ApplicationActive) onAppForeground();
+  });
+#endif
+
   fileSendTimer_ = new QTimer(this);
   connect(fileSendTimer_, &QTimer::timeout, this, &ClientController::sendNextFileChunk);
 
@@ -138,6 +208,9 @@ void ClientController::setupAndroidNotifications() {
       "com/templar/phone/CameraHelper",
       {{"nativeOnPhotoCaptured", "(Ljava/lang/String;Z)V",
         reinterpret_cast<void*>(&ClientController::onPhotoCapturedJni)}});
+  jniEnv.registerNativeMethods("com/templar/phone/AppStateTracker",
+                               {{"nativeOnForeground", "()V",
+                                 reinterpret_cast<void*>(&ClientController::onForegroundJni)}});
 #endif
 }
 
@@ -157,6 +230,13 @@ void ClientController::onPhotoCapturedJni(JNIEnv* env, jclass, jstring path, jbo
   QMetaObject::invokeMethod(
       self, [self, qpath, ok]() { self->onPhotoCaptureFinished(qpath, ok); },
       Qt::QueuedConnection);
+}
+
+// Llega tambien en el hilo de UI de Java.
+void ClientController::onForegroundJni(JNIEnv*, jclass) {
+  ClientController* self = instance_;
+  if (!self) return;
+  QMetaObject::invokeMethod(self, [self]() { self->onAppForeground(); }, Qt::QueuedConnection);
 }
 #endif
 
@@ -245,19 +325,32 @@ QString ClientController::resolveOriginalFilename(const QUrl& fileUrl) {
   return QFileInfo(name).fileName();
 }
 
-bool ClientController::shouldNotify(const QString& conversationKey) const {
+bool ClientController::isInForeground() const {
 #ifdef Q_OS_ANDROID
   // QGuiApplication::applicationState() de Qt no cambia de forma fiable en
   // Android con ConnectionService corriendo (el proceso sigue "activo"
   // aunque la Activity este pausada) -- se le pregunta a Android
   // directamente en su lugar, via AppStateTracker.
-  bool inForeground =
-      QJniObject::callStaticMethod<jboolean>("com/templar/phone/AppStateTracker", "isInForeground");
+  return QJniObject::callStaticMethod<jboolean>("com/templar/phone/AppStateTracker",
+                                                "isInForeground");
 #else
-  bool inForeground = qGuiApp->applicationState() == Qt::ApplicationActive;
+  return qGuiApp->applicationState() == Qt::ApplicationActive;
 #endif
-  bool viewingThisConversation = inForeground && conversationKey == activeConversationKey_;
-  return !viewingThisConversation;
+}
+
+bool ClientController::isBeingRead(const QString& conversationKey) const {
+  // Tener el chat abierto no basta: con la app minimizada nadie lo esta
+  // leyendo, y el mensaje se quedaba sin marcar como nuevo.
+  return conversationKey == activeConversationKey_ && isInForeground();
+}
+
+void ClientController::copyText(const QString& text) { QGuiApplication::clipboard()->setText(text); }
+
+void ClientController::moveToBackground() {
+#ifdef Q_OS_ANDROID
+  QJniObject activity = QNativeInterface::QAndroidApplication::context();
+  if (activity.isValid()) activity.callMethod<jboolean>("moveTaskToBack", "(Z)Z", true);
+#endif
 }
 
 void ClientController::startBackgroundConnectionService() {
@@ -331,6 +424,24 @@ void ClientController::setConnected(bool value) {
   emit connectedChanged();
 }
 
+void ClientController::setOnline(bool value) {
+  if (online_ == value) return;
+  online_ = value;
+  emit onlineChanged();
+}
+
+void ClientController::setBusy(bool value) {
+  if (busy_ == value) return;
+  busy_ = value;
+  emit busyChanged();
+}
+
+bool ClientController::requireOnline() {
+  if (online_) return true;
+  setErrorText(tr("Sin conexion con el servidor. Se esta reintentando."));
+  return false;
+}
+
 void ClientController::setLoggedIn(bool value) {
   if (loggedIn_ == value) return;
   loggedIn_ = value;
@@ -374,26 +485,24 @@ void ClientController::setFileTransferProgress(double value) {
 }
 
 void ClientController::connectToServer(const QString& hostAndPort) {
-  setErrorText("");
-
-  QString host = hostAndPort;
+  QString host = hostAndPort.trimmed();
   quint16 port = 8080;
-  int colonIdx = hostAndPort.lastIndexOf(':');
+  int colonIdx = host.lastIndexOf(':');
   if (colonIdx > 0) {
     bool ok = false;
-    uint parsedPort = hostAndPort.mid(colonIdx + 1).toUInt(&ok);
+    uint parsedPort = host.mid(colonIdx + 1).toUInt(&ok);
     if (ok && parsedPort > 0 && parsedPort <= 65535) {
-      host = hostAndPort.left(colonIdx);
       port = static_cast<quint16>(parsedPort);
+      host = host.left(colonIdx);
     }
   }
 
+  host_ = host;
+  port_ = port;
   setServerAddress(host + ":" + QString::number(port));
   setStatusText(tr("Conectando..."));
+  setConnected(false);
   net_.connectToServer(host, port);
-
-  QSettings settings;
-  settings.setValue("lastServerAddress", serverAddress_);
 }
 
 QString ClientController::rememberedServerAddress() const {
@@ -404,7 +513,10 @@ QString ClientController::rememberedUsername() const {
   return QSettings().value("lastUsername").toString();
 }
 
-void ClientController::disconnectFromServer() { net_.disconnectFromServer(); }
+void ClientController::disconnectFromServer() {
+  endSession();
+  net_.disconnectFromServer();
+}
 
 void ClientController::subscribePresence(const QString& peerUsername) {
   Writer w;
@@ -424,8 +536,10 @@ void ClientController::startChat(const QString& peerUsername) {
   setErrorText("");
   if (conversations_.contains(trimmed)) {
     templar::phone::debugLog(QStringLiteral("startChat: %1 ya estaba en la lista").arg(trimmed));
+    emit openConversationRequested(trimmed, conversations_.nameOf(trimmed), false);
     return;
   }
+  if (!requireOnline()) return;
   templar::phone::debugLog(QStringLiteral("startChat: preguntando al servidor por %1").arg(trimmed));
   pendingChatLookups_.insert(trimmed);
   Writer w;
@@ -438,6 +552,7 @@ void ClientController::debugLog(const QString& message) { templar::phone::debugL
 void ClientController::createGroup(const QString& name, const QStringList& inviteUsernames) {
   QString trimmed = name.trimmed();
   if (trimmed.isEmpty()) return;
+  if (!requireOnline()) return;
   pendingGroupInvitees_ = inviteUsernames;
   Writer w;
   w.str(trimmed.toStdString());
@@ -447,6 +562,7 @@ void ClientController::createGroup(const QString& name, const QStringList& invit
 void ClientController::inviteToGroup(const QString& groupKey, const QString& username) {
   QString trimmed = username.trimmed();
   if (trimmed.isEmpty()) return;
+  if (!requireOnline()) return;
   Writer w;
   w.str(groupKey.toStdString());
   w.str(trimmed.toStdString());
@@ -454,16 +570,16 @@ void ClientController::inviteToGroup(const QString& groupKey, const QString& use
 }
 
 void ClientController::kickFromGroup(const QString& groupKey, const QString& username) {
-  if (username.isEmpty()) return;
+  if (username.isEmpty() || !requireOnline()) return;
   Writer w;
   w.str(groupKey.toStdString());
   w.str(username.toStdString());
   net_.sendFrame(MsgType::KickFromGroup, w.take());
 }
 
-void ClientController::leaveGroup(const QString& groupKey) {
+bool ClientController::leaveGroup(const QString& groupKey) {
   std::string groupId = groupKey.toStdString();
-  if (groupId.empty()) return;
+  if (groupId.empty() || !requireOnline()) return false;
 
   Writer w;
   w.str(groupId);
@@ -475,9 +591,10 @@ void ClientController::leaveGroup(const QString& groupKey) {
   // GroupMemberKicked).
   conversations_.removeEntry(groupKey);
   if (activeConversationKey_ == groupKey) {
-    activeConversationKey_.clear();
+    activeConversationKey_ = QString();
     history_.setLines({});
   }
+  return true;
 }
 
 QString ClientController::groupAdmin(const QString& groupKey) const {
@@ -489,6 +606,7 @@ QStringList ClientController::groupMembers(const QString& groupKey) const {
 }
 
 void ClientController::respondToGroupInvite(quint32 inviteId, bool accept) {
+  if (!requireOnline()) return;
   Writer w;
   w.u32(inviteId);
   net_.sendFrame(accept ? MsgType::AcceptGroupInvite : MsgType::RejectGroupInvite, w.take());
@@ -523,7 +641,7 @@ void ClientController::setActiveConversation(const QString& key) {
 
 void ClientController::clearActiveConversation() {
   cancelReply();
-  activeConversationKey_.clear();
+  activeConversationKey_ = QString();
   history_.setLines({});
 }
 
@@ -557,8 +675,7 @@ void ClientController::logChat(const std::string& peerKey, int kind, const QStri
                                const QString& replyToText) {
   qint64 effectiveTimestamp = timestamp != 0 ? timestamp : QDateTime::currentSecsSinceEpoch();
   ChatLine line{kind, who, text, effectiveTimestamp, rawHtml, replyToSender, replyToText};
-  conversationHistory_[peerKey].push_back(line);
-  if (activeConversationKey_.toStdString() == peerKey) history_.append(line);
+  showLine(peerKey, line);
 
   if (localStore_.isUnlocked()) {
     try {
@@ -571,6 +688,39 @@ void ClientController::logChat(const std::string& peerKey, int kind, const QStri
       // mismo criterio que MainWindow::logChat en el escritorio.
     }
   }
+}
+
+void ClientController::showLine(const std::string& key, const ChatLine& line) {
+  conversationHistory_[key].push_back(line);
+  // isNull distingue "ningun chat abierto" de "Sistema", cuya clave es "".
+  if (!activeConversationKey_.isNull() && activeConversationKey_.toStdString() == key) {
+    history_.append(line);
+  }
+  refreshPreview(key);
+}
+
+void ClientController::refreshPreview(const std::string& key) {
+  auto it = conversationHistory_.find(key);
+  if (it == conversationHistory_.end() || it->second.empty()) return;
+  const ChatLine& line = it->second.back();
+  QString text = line.text;
+  if (line.rawHtml) {
+    const auto link = templar::client::AttachmentLink::parse(line.text);
+    if (link) text = link->label;
+  }
+  const QString qkey = QString::fromStdString(key);
+  if (line.kind == 1 && key != myUsername_) {
+    text = tr("tu: %1").arg(text);
+  } else if (line.kind == 2 && conversations_.isGroupChat(qkey)) {
+    text = line.who + ": " + text;
+  }
+  conversations_.setPreview(qkey, text.left(200).simplified(), line.timestamp);
+}
+
+void ClientController::logConnection(const QString& text) {
+  // Solo en pantalla: con mala cobertura llenarian el historial guardado.
+  showLine(kSystemKey, ChatLine{/*System=*/0, QString(), text,
+                                QDateTime::currentSecsSinceEpoch(), false, QString(), QString()});
 }
 
 void ClientController::logSystem(const QString& text) {
@@ -600,58 +750,11 @@ Bytes ClientController::encodeOutgoingText(const std::string& text) const {
   return MessagePayload::encodeText(text);
 }
 
-void ClientController::sendEncryptedToServer(const std::string& peer, const Bytes& ciphertext) {
-  Writer w;
-  w.str(peer);
-  w.u8(0);
-  w.blob(Bytes());
-  w.blob(Bytes());
-  w.blob(ciphertext);
-  w.blob(Bytes());  // usedOneTimePrekeyPub: solo aplica al primer mensaje
-  net_.sendFrame(MsgType::SendMsg, w.take());
-}
-
-void ClientController::sendGroupCiphertextToServer(const std::string& groupId,
-                                                    const std::string& recipient,
-                                                    const Bytes& ciphertext) {
-  Writer w;
-  w.str(groupId);
-  w.str(recipient);
-  w.u8(0);
-  w.blob(Bytes());
-  w.blob(Bytes());
-  w.blob(ciphertext);
-  w.blob(Bytes());  // usedOneTimePrekeyPub: solo aplica al primer mensaje
-  net_.sendFrame(MsgType::SendGroupMsg, w.take());
-}
-
-void ClientController::continueGroupFanout() {
-  if (!activeGroupFanout_) return;
-  GroupFanout& fanout = *activeGroupFanout_;
-
-  while (!fanout.remainingMembers.empty()) {
-    std::string member = fanout.remainingMembers.back();
-    fanout.remainingMembers.pop_back();
-
-    if (crypto_.hasSession(member)) {
-      Bytes ciphertext = crypto_.encryptNext(member, fanout.payload);
-      sendGroupCiphertextToServer(fanout.groupId, member, ciphertext);
-      trySaveSession(member);
-    } else {
-      pendingOutboundPeer_ = member;
-      pendingOutboundPayload_ = fanout.payload;
-      pendingOutboundGroupId_ = fanout.groupId;
-      pendingOutboundOwnLineText_.clear();
-      pendingOutboundReplyToSender_.clear();
-      pendingOutboundReplyToText_.clear();
-      Writer w;
-      w.str(member);
-      net_.sendFrame(MsgType::FetchPrekeyBundle, w.take());
-      return;
-    }
+void ClientController::fanOutToGroup(const QString& groupKey, const Bytes& payload) {
+  for (const QString& member : conversations_.membersOf(groupKey)) {
+    if (member == username()) continue;
+    outbox_.enqueue(OutboundMessage{member.toStdString(), groupKey.toStdString(), payload, {}, {}, {}});
   }
-
-  activeGroupFanout_.reset();
 }
 
 void ClientController::trySaveSession(const std::string& peer) {
@@ -685,12 +788,14 @@ void ClientController::ensureOneTimePrekeys() {
   if (!localStore_.isUnlocked()) return;
   try {
     if (localStore_.countOneTimePrekeys() < kOneTimePrekeyLowWatermark) {
-      while (localStore_.countOneTimePrekeys() < kOneTimePrekeyTarget) {
+      std::vector<std::pair<Bytes, Bytes>> fresh;
+      for (size_t n = localStore_.countOneTimePrekeys(); n < kOneTimePrekeyTarget; ++n) {
         auto kp = templar::crypto::generateX25519KeyPair();
         Bytes pub(kp.pk, kp.pk + crypto_box_PUBLICKEYBYTES);
         Bytes sec(kp.sk, kp.sk + crypto_box_SECRETKEYBYTES);
-        localStore_.saveOneTimePrekey(pub, sec);
+        fresh.emplace_back(std::move(pub), std::move(sec));
       }
+      localStore_.saveOneTimePrekeys(fresh);
     }
 
     // Se republica el pool local completo, no solo lo nuevo -- el servidor
@@ -744,13 +849,14 @@ void ClientController::loadHistoryFromStore() {
                                QString::fromStdString(hl.replyToText)});
     }
     conversationHistory_[key] = std::move(lines);
+    refreshPreview(key);
   }
 }
 
-void ClientController::sendMessage(const QString& peerKey, const QString& text) {
+bool ClientController::sendMessage(const QString& peerKey, const QString& text) {
   std::string peer = peerKey.toStdString();
   std::string plaintext = text.toStdString();
-  if (peer.empty() || plaintext.empty()) return;
+  if (peer.empty() || plaintext.empty()) return false;
 
   // Se capturan ANTES de mandar nada: cancelReply() (al final de esta
   // funcion) los borra, y el bootstrap X3DH (rama de abajo) los necesita
@@ -765,53 +871,31 @@ void ClientController::sendMessage(const QString& peerKey, const QString& text) 
     logChat(peer, /*Own=*/1, username(), text, /*rawHtml=*/false, /*persistText=*/QString(),
            /*timestamp=*/0, replySender, replyText);
     cancelReply();
-    return;
+    return true;
   }
+  // Sin conexion el texto se queda en el campo: darlo por enviado seria
+  // mentir, y la sesion cifrada avanzaria sin el.
+  if (!requireOnline()) return false;
 
-  if (crypto_.hasSession(peer)) {
-    Bytes ciphertext = crypto_.encryptNext(peer, encodeOutgoingText(plaintext));
-    sendEncryptedToServer(peer, ciphertext);
-    logChat(peer, /*Own=*/1, username(), text, false, QString(), 0, replySender, replyText);
-    trySaveSession(peer);
-  } else {
-    // Necesitamos el prekey bundle del peer antes de poder cifrar el
-    // primer mensaje (X3DH) -- se completa en el caso PrekeyBundle de
-    // onFrameReceived cuando llegue.
-    pendingOutboundPeer_ = peer;
-    pendingOutboundPayload_ = encodeOutgoingText(plaintext);
-    pendingOutboundGroupId_.clear();
-    pendingOutboundOwnLineText_ = text;
-    pendingOutboundReplyToSender_ = replySender;
-    pendingOutboundReplyToText_ = replyText;
-    Writer w;
-    w.str(peer);
-    net_.sendFrame(MsgType::FetchPrekeyBundle, w.take());
-  }
+  outbox_.enqueue(
+      OutboundMessage{peer, "", encodeOutgoingText(plaintext), text, replySender, replyText});
   cancelReply();
+  return true;
 }
 
-void ClientController::sendGroupMessage(const QString& groupKey, const QString& text) {
+bool ClientController::sendGroupMessage(const QString& groupKey, const QString& text) {
   std::string groupId = groupKey.toStdString();
   std::string plaintext = text.toStdString();
-  if (groupId.empty() || plaintext.empty()) return;
+  if (groupId.empty() || plaintext.empty()) return false;
+  if (conversations_.membersOf(groupKey).isEmpty() || !requireOnline()) return false;
 
-  QStringList qMembers = conversations_.membersOf(groupKey);
-  if (qMembers.isEmpty()) return;
-
-  // Se registra la linea propia una sola vez, ya (optimista) -- igual que
-  // al mandar a un peer con sesion ya establecida, no se espera a que cada
-  // reparto individual confirme para mostrarla.
+  // Se registra la linea propia una sola vez, ya (optimista): no se espera a
+  // que cada reparto individual confirme para mostrarla.
   logChat(groupId, /*Own=*/1, username(), text, /*rawHtml=*/false, /*persistText=*/QString(),
          /*timestamp=*/0, pendingReplyToSender_, pendingReplyToText_);
-
-  std::vector<std::string> recipients;
-  for (const QString& member : qMembers) {
-    if (member.toStdString() != myUsername_) recipients.push_back(member.toStdString());
-  }
-
-  activeGroupFanout_ = GroupFanout{groupId, encodeOutgoingText(plaintext), std::move(recipients)};
-  continueGroupFanout();
+  fanOutToGroup(groupKey, encodeOutgoingText(plaintext));
   cancelReply();
+  return true;
 }
 
 void ClientController::sendFile(const QString& peerKey, const QUrl& fileUrl) {
@@ -821,6 +905,7 @@ void ClientController::sendFile(const QString& peerKey, const QUrl& fileUrl) {
     startSelfFileAttach(fileUrl);
     return;
   }
+  if (!requireOnline()) return;
   bool isGroup = conversations_.isGroupChat(peerKey);
   if (!isGroup && !crypto_.hasSession(peer)) {
     setErrorText(tr("Manda primero un mensaje de texto a %1 para establecer la conversacion "
@@ -937,6 +1022,7 @@ void ClientController::sendNextFileChunk() {
     fileSendTimer_->stop();
     return;
   }
+  if (net_.bytesToWrite() > kMaxPendingUploadBytes) return;  // se reintenta en el siguiente tic
   auto& t = *outgoingTransfer_;
 
   QByteArray buf = t.file->read(kFileChunkSize);
@@ -987,31 +1073,10 @@ void ClientController::sendBlobPointerAndFinish() {
     // miembro.
     logChat(t.peer, /*Own=*/1, username(), tr("Archivo enviado: %1").arg(t.filename));
 
-    QStringList qMembers = conversations_.membersOf(QString::fromStdString(t.peer));
-    std::vector<std::string> recipients;
-    for (const QString& member : qMembers) {
-      if (member.toStdString() != myUsername_) recipients.push_back(member.toStdString());
-    }
-    activeGroupFanout_ = GroupFanout{t.peer, pointerPayload, std::move(recipients)};
-    continueGroupFanout();
-  } else if (crypto_.hasSession(t.peer)) {
-    Bytes ciphertext = crypto_.encryptNext(t.peer, pointerPayload);
-    sendEncryptedToServer(t.peer, ciphertext);
-    logChat(t.peer, /*Own=*/1, username(), tr("Archivo enviado: %1").arg(t.filename));
-    trySaveSession(t.peer);
+    fanOutToGroup(QString::fromStdString(t.peer), pointerPayload);
   } else {
-    // Sesion perdida entre que se empezo la subida y que termino (raro,
-    // pero posible si p.ej. se borro el almacen local a mitad) -- se
-    // bootstrea igual que un mensaje de texto normal sin sesion.
-    pendingOutboundPeer_ = t.peer;
-    pendingOutboundPayload_ = pointerPayload;
-    pendingOutboundGroupId_.clear();
-    pendingOutboundOwnLineText_ = tr("Archivo enviado: %1").arg(t.filename);
-    pendingOutboundReplyToSender_.clear();
-    pendingOutboundReplyToText_.clear();
-    Writer w;
-    w.str(t.peer);
-    net_.sendFrame(MsgType::FetchPrekeyBundle, w.take());
+    outbox_.enqueue(OutboundMessage{t.peer, "", pointerPayload,
+                                    tr("Archivo enviado: %1").arg(t.filename), {}, {}});
   }
 }
 
@@ -1021,7 +1086,8 @@ void ClientController::onFileBlobPointerReceived(const std::string& originKey,
                                                   const QString& filename, quint64 fileSize,
                                                   const Bytes& fileKey, const Bytes& fileHeader,
                                                   qint64 sentAt) {
-  if (fileSize > kMaxFileSize || fileKey.size() != templar::crypto::kFileKeyBytes ||
+  if (!templar::client::isValidBlobId(blobId) || fileSize > kMaxFileSize ||
+      fileKey.size() != templar::crypto::kFileKeyBytes ||
       fileHeader.size() != templar::crypto::kFileHeaderBytes) {
     setErrorText(tr("Se rechaza un puntero de archivo invalido de %1.")
                      .arg(QString::fromStdString(sender)));
@@ -1066,7 +1132,7 @@ void ClientController::onFileBlobPointerReceived(const std::string& originKey,
                 tr("Descargar") + " " + filename.toHtmlEscaped() + " (" + sizeText + ")</a>";
   logChat(originKey, /*Peer=*/2, QString::fromStdString(sender), link, /*rawHtml=*/true,
          /*persistText=*/QString(), sentAt);
-  if (originKey != activeConversationKey_.toStdString()) markUnread(originKey);
+  if (!isBeingRead(QString::fromStdString(originKey))) markUnread(originKey);
 }
 
 void ClientController::startBlobDownload(const QString& blobIdQ) {
@@ -1076,23 +1142,16 @@ void ClientController::startBlobDownload(const QString& blobIdQ) {
     setErrorText(tr("Ese enlace de descarga ya no esta disponible en esta sesion."));
     return;
   }
+  if (!requireOnline()) return;
   if (activeDownload_) {
     setErrorText(tr("Ya hay una descarga en curso, espera a que termine."));
     return;
   }
 
-  PendingBlobDownload pending = std::move(it->second);
-  pendingBlobDownloads_.erase(it);
-  // Se borra de LocalStore aqui, al empezar la descarga -- no al terminar
-  // con exito -- para que coincida con el borrado de arriba: si falla o
-  // llega corrupto, no queda un puntero persistido "zombie" sin entrada en
-  // memoria que lo respalde.
-  if (localStore_.isUnlocked()) {
-    try {
-      localStore_.deletePendingBlobDownload(blobId);
-    } catch (const std::exception&) {
-    }
-  }
+  // El puntero (con la clave) se conserva hasta que la descarga termine bien:
+  // borrarlo al empezar dejaba el archivo irrecuperable si se cortaba la
+  // conexion a medias. Ver onBlobEndReceived.
+  const PendingBlobDownload pending = it->second;
 
   // .fileName() descarta cualquier componente de ruta (p.ej.
   // "../../etc/passwd") -- nunca hay que confiar en el nombre que manda el
@@ -1201,6 +1260,13 @@ void ClientController::onBlobEndReceived(const std::string& blobId) {
       d.usesMediaStore ? (isImageFilename(d.filename) ? tr("Galeria") : tr("Descargas")) : savedPath;
 
   if (d.finalTagSeen) {
+    pendingBlobDownloads_.erase(blobId);
+    if (localStore_.isUnlocked()) {
+      try {
+        localStore_.deletePendingBlobDownload(blobId);
+      } catch (const std::exception&) {
+      }
+    }
     logChat(d.originKey, /*Peer=*/2, QString::fromStdString(d.sender),
            tr("Archivo '%1' recibido y verificado -> %2").arg(d.filename, location));
   } else {
@@ -1234,12 +1300,18 @@ void ClientController::onBlobNotFound(const std::string& blobId, const QString& 
 
 void ClientController::cancelActiveTransfers() {
   fileSendTimer_->stop();
+  if (outgoingTransfer_ || activeDownload_) {
+    setErrorText(tr("Se corto la conexion durante la transferencia. Vuelve a intentarlo."));
+  }
   outgoingTransfer_.reset();
+  // Lo recibido a medias se borra: el enlace sigue valiendo para repetirla.
+  if (activeDownload_ && activeDownload_->usesMediaStore) {
 #ifdef Q_OS_ANDROID
-  // Mismo criterio de "se queda lo escrito hasta ahora" que el resto de
-  // finales no-exitosos con fichero privado (nunca se borro aqui tampoco).
-  if (activeDownload_ && activeDownload_->usesMediaStore) finalizeMediaStoreWrite(/*keep=*/true);
+    finalizeMediaStoreWrite(/*keep=*/false);
 #endif
+  } else if (activeDownload_) {
+    activeDownload_->file->remove();
+  }
   activeDownload_.reset();
   setFileTransferStatus("");
   setFileTransferProgress(0.0);
@@ -1261,99 +1333,254 @@ Bytes ClientController::buildRegisterPayload(const std::string& username,
   return w.take();
 }
 
-void ClientController::registerAccount(const QString& username, const QString& password) {
+void ClientController::registerAccount(const QString& hostAndPort, const QString& username,
+                                       const QString& password) {
   setErrorText("");
   if (username.isEmpty() || password.size() < 8) {
     setErrorText(
         tr("El usuario no puede estar vacio y la contrasena necesita al menos 8 caracteres."));
     return;
   }
-  pendingUsername_ = username.toStdString();
-  pendingPassword_ = password.toStdString();
-  net_.sendFrame(MsgType::Register, buildRegisterPayload(pendingUsername_, pendingPassword_));
+  startAuth(AuthAction::Register, hostAndPort, username, password);
 }
 
-void ClientController::login(const QString& username, const QString& password) {
+void ClientController::login(const QString& hostAndPort, const QString& username,
+                             const QString& password) {
   setErrorText("");
-  pendingUsername_ = username.toStdString();
+  startAuth(AuthAction::Login, hostAndPort, username, password);
+}
+
+void ClientController::startAuth(AuthAction action, const QString& hostAndPort,
+                                 const QString& username, const QString& password) {
+  if (busy_ || loggedIn_) return;
+  if (hostAndPort.trimmed().isEmpty()) {
+    setErrorText(tr("Escribe la direccion del servidor."));
+    return;
+  }
+  setBusy(true);
+  pendingAction_ = action;
+  pendingUsername_ = username.trimmed().toStdString();
   pendingPassword_ = password.toStdString();
+  // Siempre una conexion nueva: el servidor corta a los 20 s a quien se queda
+  // sin iniciar sesion, y antes habia que escribirlo todo en ese tiempo.
+  connectToServer(hostAndPort);
+}
 
-  Writer w;
-  w.str(pendingUsername_);
-  w.str(pendingPassword_);
-  net_.sendFrame(MsgType::Login, w.take());
+void ClientController::sendPendingAuth() {
+  if (pendingAction_ == AuthAction::Register) {
+    // Identidad nueva para cada cuenta: la que hubiera en memoria puede ser de
+    // otra con la que se entro antes sin cerrar la app.
+    crypto_ = templar::client::CryptoEngine();
+    cryptoOwner_ = pendingUsername_;
+    net_.sendFrame(MsgType::Register, buildRegisterPayload(pendingUsername_, pendingPassword_));
+  } else if (pendingAction_ == AuthAction::Login) {
+    Writer w;
+    w.str(pendingUsername_);
+    w.str(pendingPassword_);
+    net_.sendFrame(MsgType::Login, w.take());
+  }
+}
 
-  QSettings().setValue("lastUsername", username);
+void ClientController::cancelPendingAuth() {
+  pendingAction_ = AuthAction::None;
+  sodium_memzero(pendingPassword_.data(), pendingPassword_.size());
+  pendingPassword_.clear();
+  setBusy(false);
+}
+
+void ClientController::onCertificateNeedsTrust(const QString& host, quint16 port,
+                                               const QString& fingerprint, bool changed) {
+  // Nada de reintentos hasta que el usuario decida.
+  reconnectTimer_.stop();
+  promptHost_ = host;
+  promptPort_ = port;
+  promptFingerprint_ = fingerprint;
+  setStatusText(tr("Certificado sin confirmar."));
+  // En grupos de 4, para poder compararla de un vistazo.
+  QString pretty = fingerprint.toUpper();
+  for (qsizetype i = pretty.size() - 4; i > 0; i -= 4) pretty.insert(i, ' ');
+  emit certificatePrompt(host + ":" + QString::number(port), pretty, changed);
+}
+
+void ClientController::acceptCertificate() {
+  if (promptFingerprint_.isEmpty()) return;
+  setStatusText(tr("Conectando..."));
+  net_.trustCertificateAndReconnect(promptHost_, promptPort_, promptFingerprint_);
+  promptFingerprint_.clear();
+}
+
+void ClientController::rejectCertificate() {
+  if (promptFingerprint_.isEmpty()) return;
+  promptFingerprint_.clear();
+  if (loggedIn_) endSession();
+  cancelPendingAuth();
+  setStatusText(tr("Desconectado"));
 }
 
 void ClientController::onNetConnected() {
   setConnected(true);
-  setStatusText(tr("Conectado."));
-  logSystem(tr("Conectado."));
+  reconnectTimer_.stop();
+  if (!loggedIn_) {
+    setStatusText(tr("Conectado."));
+    logSystem(tr("Conectado."));
+  }
 #ifdef TEMPLAR_DEBUG_LOGGING
   // Build de diagnostico puntual -- ver phone/src/DebugLog.hpp. Se anuncia
   // aqui (no en el arranque) para que aparezca ya dentro del chat
   // "Sistema", que solo se ve tras iniciar sesion.
   logSystem(QStringLiteral("[DEBUG] Log detallado en: %1").arg(templar::phone::debugLogFilePath()));
 #endif
-  startBackgroundConnectionService();
+  sendPendingAuth();
 }
 
 void ClientController::onNetDisconnected() {
   setConnected(false);
+  if (loggedIn_) {
+    beginReconnect();
+    return;
+  }
+  setStatusText(tr("Desconectado"));
+  if (busy_) {
+    setErrorText(tr("El servidor cerro la conexion."));
+    cancelPendingAuth();
+  }
+}
+
+void ClientController::onNetError(const QString& message) {
+  if (loggedIn_) {
+    beginReconnect();
+    return;
+  }
+  setStatusText(tr("Desconectado"));
+  // Sin nada en marcha es el corte normal por no iniciar sesion: no debe
+  // tapar el error que el usuario este leyendo.
+  if (busy_) {
+    setErrorText(message);
+    cancelPendingAuth();
+  }
+}
+
+// --- Reconexion ---
+//
+// loggedIn_ significa "hay una sesion abierta en la app" y sobrevive a los
+// cortes: chats, historial y almacen local siguen en pantalla. online_ dice si
+// ademas el servidor nos tiene dentro ahora mismo.
+
+void ClientController::beginReconnect() {
+  probeTimer_.stop();
+  setConnected(false);
+  if (online_) {
+    setOnline(false);
+    logConnection(tr("Conexion perdida. Reconectando..."));
+    cancelActiveTransfers();
+    outbox_.pause();
+    conversations_.setAllPeersOffline();
+  }
+  if (reconnectTimer_.isActive() || !promptFingerprint_.isEmpty()) return;
+  constexpr int kSteps = static_cast<int>(std::size(kReconnectDelaysMs));
+  reconnectTimer_.start(kReconnectDelaysMs[std::min(reconnectAttempt_, kSteps - 1)]);
+  ++reconnectAttempt_;
+  setStatusText(tr("Sin conexion. Reconectando..."));
+}
+
+void ClientController::reconnectNow() {
+  if (!loggedIn_ || online_ || !promptFingerprint_.isEmpty()) return;
+  reconnectTimer_.stop();
+  pendingAction_ = AuthAction::Login;
+  pendingUsername_ = myUsername_;
+  pendingPassword_ = sessionPassword_;
+  net_.connectToServer(host_, port_);
+}
+
+void ClientController::checkConnectionNow() {
+  if (!loggedIn_) return;
+  if (!online_) {
+    // Solo si se estaba esperando: con un intento en marcha, reiniciarlo lo
+    // retrasaria.
+    if (reconnectTimer_.isActive()) {
+      reconnectAttempt_ = 0;
+      reconnectNow();
+    }
+    return;
+  }
+  if (probeTimer_.isActive()) return;
+  // El protocolo no tiene ping: se pregunta por uno mismo, que cualquier
+  // version del servidor contesta. Cualquier frame que llegue vale de prueba.
+  probeTimer_.start();
+  Writer w;
+  w.str(myUsername_);
+  net_.sendFrame(MsgType::LookupUser, w.take());
+}
+
+void ClientController::onAppForeground() {
+  checkConnectionNow();
+  if (loggedIn_ && !activeConversationKey_.isEmpty()) {
+    clearUnread(activeConversationKey_.toStdString());
+  }
+}
+
+void ClientController::resumeSession() {
+  reconnectAttempt_ = 0;
+  reconnectTimer_.stop();
+  cancelPendingAuth();
+  setOnline(true);
+  setErrorText("");
+  setStatusText(tr("Conectado como %1.").arg(username()));
+  logConnection(tr("Conexion recuperada."));
+  // El servidor olvida las suscripciones al cortar, y manda otra vez las
+  // invitaciones pendientes.
+  pendingInvites_.clear();
+  emit pendingInvitesChanged();
+  for (const QString& peer : conversations_.peerKeys()) {
+    if (!peer.isEmpty() && peer != username()) subscribePresence(peer);
+  }
+  ensureOneTimePrekeys();
+  outbox_.resume();
+}
+
+void ClientController::endSession() {
+  reconnectTimer_.stop();
+  probeTimer_.stop();
+  reconnectAttempt_ = 0;
+  setOnline(false);
   setLoggedIn(false);
   setStatusText(tr("Desconectado"));
-  setUsername("");
   localStore_.lock();
+  sodium_memzero(sessionPassword_.data(), sessionPassword_.size());
+  sessionPassword_.clear();
   stopBackgroundConnectionService();
+  cancelReply();
+  outbox_.clear();
+  cancelActiveTransfers();
+  setErrorText("");
 
   // ClientController es un unico objeto que vive mientras dure la app --
-  // sobrevive a un logout, a diferencia de LocalStore (que se bloquea
-  // arriba). Sin esto, los chats/historial/grupos de la cuenta anterior se
-  // quedaban pegados en pantalla al iniciar sesion despues con una cuenta
-  // distinta en la misma sesion de la app (bug real reportado: se veian
-  // chats -- con su contenido -- que no pertenecian a la cuenta nueva).
+  // sobrevive a un logout. Sin esto, los chats/historial/grupos de la cuenta
+  // anterior se quedaban pegados en pantalla al iniciar sesion despues con
+  // una cuenta distinta (bug real reportado).
+  setUsername("");
   pendingChatLookups_.clear();
   conversations_.clear();
   conversationHistory_.clear();
-  // "Sistema" se vuelve a anadir de inmediato, vacia -- ver el comentario
-  // de kSystemKey sobre por que hace falta volver a registrarla aqui (a
-  // diferencia del escritorio, que nunca la borra). El aviso de
-  // desconexion se registra aqui, DESPUES de re-anadirla (si fuera antes
-  // del clear() de arriba, desaparecia de la vista en caliente al
-  // instante) -- a cambio, como el almacen local ya esta bloqueado en
-  // este punto, este aviso concreto no sobrevive a un reinicio (aceptable
-  // para una notificacion de "se corto la conexion").
   conversations_.upsert(QString::fromLatin1(kSystemKey), tr("Sistema"), false);
   conversations_.setOnline(QString::fromLatin1(kSystemKey), true);
-  logSystem(tr("Conexion cerrada."));
   knownGroupKeys_.clear();
   history_.setLines({});
-  activeConversationKey_.clear();
-  pendingOutboundPeer_.reset();
-  pendingOutboundPayload_.clear();
-  pendingOutboundGroupId_.clear();
-  pendingOutboundOwnLineText_.clear();
-  activeGroupFanout_.reset();
+  activeConversationKey_ = QString();
   pendingGroupInvitees_.clear();
   pendingInvites_.clear();
   emit pendingInvitesChanged();
-  cancelActiveTransfers();
   pendingBlobDownloads_.clear();
   unreadCounts_.clear();
 }
 
-void ClientController::onNetError(const QString& message) {
-  setErrorText(message);
-  logSystem(tr("Error de red: %1").arg(message));
-}
-
 void ClientController::onFrameReceived(MsgType type, Bytes payload) {
+  probeTimer_.stop();  // ha llegado algo: la conexion esta viva
   try {
     switch (type) {
       case MsgType::RegisterOk: {
         setErrorText("");
-        setStatusText(tr("Registro exitoso. Ya puedes iniciar sesion."));
+        setStatusText(tr("Registro exitoso. Iniciando sesion..."));
         logSystem(tr("Registro exitoso como %1.").arg(QString::fromStdString(pendingUsername_)));
 
         // Una cuenta recien registrada NUNCA debe heredar el almacen local
@@ -1373,19 +1600,39 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
           // Un fallo guardando el almacen local no debe impedir que el
           // registro en el servidor cuente como exitoso.
         }
+        pendingAction_ = AuthAction::Login;
+        sendPendingAuth();
         break;
       }
       case MsgType::RegisterErr: {
         Reader r(payload);
         QString reason = QString::fromStdString(r.str());
+        cancelPendingAuth();
         setErrorText(reason);
         logSystem(tr("Error de registro: %1").arg(reason));
         break;
       }
       case MsgType::LoginOk: {
+        if (online_ || pendingAction_ != AuthAction::Login) break;
+        if (loggedIn_) {
+          resumeSession();
+          break;
+        }
+        QSettings settings;
+        settings.setValue("lastServerAddress", serverAddress_);
+        settings.setValue("lastUsername", QString::fromStdString(pendingUsername_));
+        sessionPassword_ = pendingPassword_;
+        if (cryptoOwner_ != pendingUsername_) {
+          // Identidad y sesiones de otra cuenta usada antes sin cerrar la app:
+          // cifrar con ellas mezclaria las dos.
+          crypto_ = templar::client::CryptoEngine();
+          cryptoOwner_ = pendingUsername_;
+        }
         setUsername(pendingUsername_);
         setErrorText("");
         setLoggedIn(true);
+        setOnline(true);
+        startBackgroundConnectionService();
         logSystem(tr("Sesion iniciada como %1.").arg(QString::fromStdString(myUsername_)));
 
         // Se registra ANTES de loadHistoryFromStore() (mas abajo) para que
@@ -1397,9 +1644,14 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
         // simplicidad que kSystemKey de arriba.
         conversations_.setOnline(QString::fromStdString(myUsername_), true);
 
-        UnlockResult unlockResult = localStore_.unlock(myUsername_, pendingPassword_);
-        pendingPassword_.assign(pendingPassword_.size(), '\0');
-        pendingPassword_.clear();
+        // Un almacen ilegible no debe dejar la app a medio entrar.
+        UnlockResult unlockResult = UnlockResult::WrongPassword;
+        try {
+          unlockResult = localStore_.unlock(myUsername_, sessionPassword_);
+        } catch (const std::exception& e) {
+          logSystem(QString::fromUtf8(e.what()));
+        }
+        cancelPendingAuth();
 
         if (unlockResult == UnlockResult::WrongPassword) {
           QString msg =
@@ -1472,6 +1724,10 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
       case MsgType::LoginErr: {
         Reader r(payload);
         QString reason = QString::fromStdString(r.str());
+        // Rechazado al reconectar: la cuenta ya no vale o hay demasiados
+        // intentos. Insistir solo empeoraria lo segundo.
+        if (loggedIn_) endSession();
+        cancelPendingAuth();
         setErrorText(reason);
         logSystem(tr("Error de inicio de sesion: %1").arg(reason));
         break;
@@ -1522,6 +1778,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
           templar::phone::debugLog(
               QStringLiteral("startChat: upsert(%1) devolvio isNew=%2").arg(username).arg(isNew));
           if (isNew) subscribePresence(username);
+          emit openConversationRequested(username, username, false);
         } else {
           setErrorText(tr("El usuario '%1' no existe.").arg(username));
         }
@@ -1536,7 +1793,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
       case MsgType::MyGroups: {
         Reader r(payload);
         uint32_t count = r.u32();
-        conversations_.removeGroups();
+        QSet<QString> current;
         for (uint32_t i = 0; i < count; ++i) {
           std::string groupId = r.str();
           std::string name = r.str();
@@ -1546,13 +1803,13 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
           members.reserve(static_cast<int>(memberCount));
           for (uint32_t j = 0; j < memberCount; ++j) members << QString::fromStdString(r.str());
           QString qGroupId = QString::fromStdString(groupId);
+          current.insert(qGroupId);
           conversations_.upsert(qGroupId, QString::fromStdString(name), /*isGroup=*/true);
           conversations_.setGroupInfo(qGroupId, QString::fromStdString(admin), members);
+          refreshPreview(groupId);
           knownGroupKeys_.insert(groupId);
-          // removeGroups() de mas arriba borro la entrada anterior del
-          // grupo (si la habia) -- la entrada nueva empieza con el
-          // contador a 0, asi que hay que reaplicarlo aqui desde
-          // unreadCounts_ (ver el comentario del caso LoginOk).
+          // Al iniciar sesion el grupo se lista aqui por primera vez: hay que
+          // ponerle el contador que se cargo en LoginOk.
           auto ucIt = unreadCounts_.find(groupId);
           if (ucIt != unreadCounts_.end() && ucIt->second > 0) {
             conversations_.setUnreadCount(qGroupId, ucIt->second);
@@ -1564,6 +1821,8 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
             }
           }
         }
+        conversations_.removeGroupsExcept(current);
+        for (const QString& g : current) emit groupInfoChanged(g);
         break;
       }
       case MsgType::GroupMemberJoined: {
@@ -1580,6 +1839,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
         QString kicked = QString::fromStdString(r.str());
         if (kicked == QString::fromStdString(myUsername_)) {
           conversations_.removeEntry(groupId);
+          emit removedFromGroup(groupId);
         } else {
           conversations_.removeMember(groupId, kicked);
           emit groupInfoChanged(groupId);
@@ -1597,104 +1857,19 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
         break;
       }
       case MsgType::PrekeyBundle: {
-        if (!pendingOutboundPeer_) break;
-        std::string peer = *pendingOutboundPeer_;
-        Bytes pointerPayload = pendingOutboundPayload_;
-        std::string groupId = pendingOutboundGroupId_;
-        QString ownLineText = pendingOutboundOwnLineText_;
-        QString replyToSender = pendingOutboundReplyToSender_;
-        QString replyToText = pendingOutboundReplyToText_;
-        pendingOutboundPeer_.reset();
-        pendingOutboundPayload_.clear();
-        pendingOutboundGroupId_.clear();
-        pendingOutboundOwnLineText_.clear();
-        pendingOutboundReplyToSender_.clear();
-        pendingOutboundReplyToText_.clear();
-
-        Reader r(payload);
-        templar::crypto::PrekeyBundle bundle{};
-        Bytes idX = r.blob();
-        Bytes idEd = r.blob();
-        Bytes spk = r.blob();
-        bundle.signedPrekeySig = r.blob();
-        Bytes otpk = r.blob();
-
-        bool sizesOk = idX.size() == crypto_box_PUBLICKEYBYTES &&
-                      idEd.size() == crypto_sign_PUBLICKEYBYTES &&
-                      spk.size() == crypto_box_PUBLICKEYBYTES &&
-                      (otpk.empty() || otpk.size() == crypto_box_PUBLICKEYBYTES);
-        // A diferencia de una sola cadena de "if falla, break": en un
-        // fan-out de grupo un bundle invalido de UN miembro no debe cortar
-        // el envio al resto -- por eso esto es un if/else que siempre cae
-        // hasta el continueGroupFanout() de mas abajo, en vez de salir del
-        // case a mitad camino.
-        if (!sizesOk) {
-          setErrorText(tr("Bundle de prekeys con tamano invalido, se descarta."));
-        } else {
-          std::copy(idX.begin(), idX.end(), bundle.identityPkX25519);
-          std::copy(idEd.begin(), idEd.end(), bundle.identityPkEd25519);
-          std::copy(spk.begin(), spk.end(), bundle.signedPrekeyPub);
-          bundle.hasOneTimePrekey = !otpk.empty();
-          if (bundle.hasOneTimePrekey) {
-            std::copy(otpk.begin(), otpk.end(), bundle.oneTimePrekeyPub);
-          }
-
-          if (!bundle.verify()) {
-            setErrorText(tr("El bundle de '%1' tiene una firma invalida -- posible "
-                            "intermediario. Mensaje NO enviado.")
-                             .arg(QString::fromStdString(peer)));
-          } else {
-            auto first = crypto_.encryptFirst(peer, bundle, pointerPayload);
-            Writer w;
-            if (groupId.empty()) {
-              w.str(peer);
-              w.u8(1);
-              w.blob(first.senderIdentityPkX25519);
-              w.blob(first.senderEphemeralPk);
-              w.blob(first.ciphertext);
-              w.blob(otpk);
-              net_.sendFrame(MsgType::SendMsg, w.take());
-              if (!ownLineText.isEmpty()) {
-                logChat(peer, /*Own=*/1, username(), ownLineText, /*rawHtml=*/false,
-                       /*persistText=*/QString(), /*timestamp=*/0, replyToSender, replyToText);
-              }
-            } else {
-              w.str(groupId);
-              w.str(peer);
-              w.u8(1);
-              w.blob(first.senderIdentityPkX25519);
-              w.blob(first.senderEphemeralPk);
-              w.blob(first.ciphertext);
-              w.blob(otpk);
-              net_.sendFrame(MsgType::SendGroupMsg, w.take());
-              // La linea propia ya se registro una vez en
-              // sendGroupMessage() al arrancar el fan-out.
-            }
-            trySaveSession(peer);
-          }
-        }
-
-        if (!groupId.empty()) continueGroupFanout();
+        outbox_.handleBundle(payload);
         break;
       }
       case MsgType::PrekeyBundleErr: {
         Reader r(payload);
-        setErrorText(tr("No se pudo iniciar conversacion: %1").arg(QString::fromStdString(r.str())));
-        bool wasGroupFanout = pendingOutboundPeer_ && !pendingOutboundGroupId_.empty();
-        pendingOutboundPeer_.reset();
-        pendingOutboundPayload_.clear();
-        pendingOutboundGroupId_.clear();
-        pendingOutboundOwnLineText_.clear();
-        pendingOutboundReplyToSender_.clear();
-        pendingOutboundReplyToText_.clear();
-        if (wasGroupFanout) continueGroupFanout();
+        outbox_.handleBundleError(QString::fromStdString(r.str()));
         break;
       }
       case MsgType::UploadBlobBeginOk: {
         if (!outgoingTransfer_) break;
         Reader r(payload);
         outgoingTransfer_->blobId = r.str();
-        fileSendTimer_->start(0);  // ya tenemos blobId, ahora si se puede empezar a mandar
+        fileSendTimer_->start(5);  // ya tenemos blobId, ahora si se puede empezar a mandar
         break;
       }
       case MsgType::UploadBlobBeginErr: {
@@ -1777,17 +1952,23 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
                      /*rawHtml=*/false, /*persistText=*/QString(), sentAt,
                      QString::fromStdString(decoded.replyToSender),
                      QString::fromStdString(decoded.replyToText));
-              if (sender != activeConversationKey_.toStdString()) markUnread(sender);
-              if (shouldNotify(qsender)) showSystemNotification(qsender, tr("Nuevo mensaje"));
+              if (!isBeingRead(qsender)) markUnread(sender);
+              if (!isBeingRead(qsender)) {
+                showSystemNotification(qsender, tr("Nuevo mensaje"));
+              }
               break;
             }
             case PayloadKind::FileBlobPointer:
               trySaveSession(sender);
+              if (conversations_.upsert(QString::fromStdString(sender),
+                                        QString::fromStdString(sender), /*isGroup=*/false)) {
+                subscribePresence(QString::fromStdString(sender));
+              }
               onFileBlobPointerReceived(sender, sender, decoded.blobId,
                                        QString::fromStdString(decoded.filename),
                                        decoded.fileSize, decoded.fileKey, decoded.fileHeader,
                                        sentAt);
-              if (shouldNotify(QString::fromStdString(sender))) {
+              if (!isBeingRead(QString::fromStdString(sender))) {
                 showSystemNotification(QString::fromStdString(sender), tr("Nuevo archivo"));
               }
               break;
@@ -1845,9 +2026,9 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
                    QString::fromStdString(decoded.text), /*rawHtml=*/false,
                    /*persistText=*/QString(), sentAt, QString::fromStdString(decoded.replyToSender),
                    QString::fromStdString(decoded.replyToText));
-            if (groupId != activeConversationKey_.toStdString()) markUnread(groupId);
+            if (!isBeingRead(QString::fromStdString(groupId))) markUnread(groupId);
             QString qGroupId = QString::fromStdString(groupId);
-            if (shouldNotify(qGroupId)) {
+            if (!isBeingRead(qGroupId)) {
               showSystemNotification(conversations_.nameOf(qGroupId), tr("Nuevo mensaje"));
             }
           } else if (decoded.kind == PayloadKind::FileBlobPointer) {
@@ -1855,7 +2036,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
                                      QString::fromStdString(decoded.filename), decoded.fileSize,
                                      decoded.fileKey, decoded.fileHeader, sentAt);
             QString qGroupId = QString::fromStdString(groupId);
-            if (shouldNotify(qGroupId)) {
+            if (!isBeingRead(qGroupId)) {
               showSystemNotification(conversations_.nameOf(qGroupId),
                                      tr("Nuevo archivo de %1").arg(QString::fromStdString(sender)));
             }

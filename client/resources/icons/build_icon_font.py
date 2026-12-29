@@ -26,13 +26,24 @@ FAMILY_NAME = "Templar Icons"
 # U+23FB POWER SYMBOL -- icono de "cerrar sesion".
 ICON_CODEPOINTS = [0x27A4, 0x23FB]
 
+# {codepoint en la app: codepoint en la fuente origen}. La lupa va en la zona de
+# uso privado: con su codepoint real (U+1F50D) el sistema la dibuja como emoji.
+REMAPPED = {0xE001: 0x1F50D}
+
 
 def main():
     font = TTFont(SOURCE_FONT)
 
     subsetter = subset.Subsetter()
-    subsetter.populate(unicodes=ICON_CODEPOINTS)
+    subsetter.populate(unicodes=ICON_CODEPOINTS + list(REMAPPED.values()))
     subsetter.subset(font)
+
+    for table in font["cmap"].tables:
+        for target, source in REMAPPED.items():
+            if source in table.cmap and not table.isUnicode():
+                continue
+            if source in table.cmap:
+                table.cmap[target] = table.cmap.pop(source)
 
     # Renombra la familia para que no se confunda con una "Noto Sans
     # Symbols2" del sistema (que tendria metricas/cobertura distintas) --
@@ -43,7 +54,7 @@ def main():
         name_table.setName(FAMILY_NAME, name_id, 1, 0, 0)
 
     font.save(OUTPUT_FONT)
-    print(f"Escrito {OUTPUT_FONT} con {len(ICON_CODEPOINTS)} icono(s)")
+    print(f"Escrito {OUTPUT_FONT} con {len(ICON_CODEPOINTS) + len(REMAPPED)} icono(s)")
 
 
 if __name__ == "__main__":

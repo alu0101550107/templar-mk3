@@ -65,7 +65,7 @@ Ubicacion tipica: `~/Android/Sdk`.
 El Android Gradle Plugin (usado por Qt para empaquetar el APK) no funciona
 con JDK muy nuevo (probado: **JDK 26 rompe el paso de empaquetado** con un
 error de `jlink`/`core-for-system-modules.jar` al compilar
-`compileDebugJavaWithJavac`). Si tu sistema tiene un JDK mas nuevo como
+`compileReleaseJavaWithJavac`). Si tu sistema tiene un JDK mas nuevo como
 version por defecto (`java -version`), instala ademas el 17:
 
 ```bash
@@ -125,7 +125,7 @@ cmake -S . -B build-android \
   -DQT_HOST_PATH="$HOME/Qt/$QT_VERSION/gcc_64" \
   -DANDROID_SDK_ROOT="$HOME/Android/Sdk" \
   -DANDROID_NDK_ROOT="$HOME/Android/Sdk/ndk/$NDK_VERSION" \
-  -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_BUILD_TYPE=Release \
   -DTEMPLAR_BUILD_PHONE=ON
 ```
 
@@ -139,24 +139,29 @@ JAVA_HOME=/usr/lib/jvm/java-17-openjdk \
   cmake --build build-android --target templar_phone_make_apk -j$(nproc)
 ```
 
-`CMAKE_BUILD_TYPE=Debug` es lo que hace que salga un APK de **depuracion**
-(firmado automaticamente con la clave de depuracion, instalable
-directamente con `adb install`) en vez de uno de **release sin firmar**
-(que necesitaria firmarlo a mano antes de poder instalarlo en cualquier
-sitio) -- si cambias a `Release`/`RelWithDebInfo`, el APK aparece en
-`.../apk/release/android-build-release-unsigned.apk` en su lugar.
+Con `Release` sale un APK **sin firmar**. Para poder instalarlo hay que
+alinearlo y firmarlo, siempre con la **misma clave** que las versiones ya
+instaladas (`~/.android/debug.keystore`): con otra, Android rechaza la
+actualizacion. Guarda una copia de ese archivo.
 
-El APK de depuracion queda en:
+```bash
+BT="$HOME/Android/Sdk/build-tools/36.0.0"   # ajusta a tu version
+$BT/zipalign -P 16 4 \
+  build-android/phone/android-build/build/outputs/apk/release/android-build-release-unsigned.apk \
+  build-android/templar.apk
+$BT/apksigner sign --ks ~/.android/debug.keystore \
+  --ks-key-alias androiddebugkey --ks-pass pass:android build-android/templar.apk
+```
 
-```
-build-android/phone/android-build/build/outputs/apk/debug/android-build-debug.apk
-```
+`build_mobile.sh` hace todo esto y deja el resultado en
+`build-android/templar.apk`. Otra clave se indica con `TEMPLAR_KEYSTORE`,
+`TEMPLAR_KEY_ALIAS` y `TEMPLAR_KEYSTORE_PASS`.
 
 **Instalar en un dispositivo conectado:**
 
 ```bash
 ~/Android/Sdk/platform-tools/adb install -r \
-  build-android/phone/android-build/build/outputs/apk/debug/android-build-debug.apk
+  build-android/templar.apk
 ```
 
 `-r` reinstala/actualiza si ya estaba instalada (conserva los datos de la
@@ -168,7 +173,7 @@ app -- la cuenta y el historial local NO se pierden al actualizar).
   `libssl_3.so`/`libcrypto_3.so` (ver 1.1, componente "Android OpenSSL").
   El propio CMake avisa de esto con un `message(WARNING ...)` en tiempo de
   configuracion si no las encuentra -- revisa la salida de `cmake -S ...`.
-- **Fallo de `compileDebugJavaWithJavac`/`jlink`/`core-for-system-modules`**:
+- **Fallo de `compileReleaseJavaWithJavac`/`jlink`/`core-for-system-modules`**:
   JDK por defecto demasiado nuevo -- ver 1.3, hace falta JDK 17 via
   `JAVA_HOME` para el paso de empaquetado especificamente.
 - **"Module 'Templar' contains no type named 'Main'" en tiempo de

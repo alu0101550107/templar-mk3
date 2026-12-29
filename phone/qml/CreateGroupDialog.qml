@@ -12,20 +12,19 @@ Dialog {
     id: dialog
     modal: true
     anchors.centerIn: parent
-    width: Math.min(parent ? parent.width - 40 : 320, 320)
+    width: Math.min(parent ? parent.width - 32 : 320, 420)
 
     background: Rectangle {
         color: theme.background
         border.color: theme.accent
         border.width: 1
-        radius: 4
     }
 
     header: Label {
         text: qsTr("Nuevo grupo")
         color: theme.accent
         font.bold: true
-        font.family: "JetBrains Mono"
+        font.family: theme.fontFamily
         padding: 12
     }
 
@@ -108,8 +107,8 @@ Dialog {
 
             Label {
                 text: qsTr("(todavia no tienes ningun chat 1-a-1 a quien invitar)")
-                color: "#666666"
-                font.pixelSize: 11
+                color: theme.systemMessage
+                font.pixelSize: theme.smallSize
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
                 visible: contactsRepeater.count === 0

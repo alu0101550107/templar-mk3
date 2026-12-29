@@ -42,14 +42,27 @@ ApplicationWindow {
     minimumHeight: isMobilePlatform ? undefined : height
     maximumHeight: isMobilePlatform ? undefined : height
 
-    // --- Escala del contenido ---
-    // Ancho de referencia sobre el que esta pensado el diseno (un movil
-    // "medio" tipico). Fuentes y margenes se derivan de esta escala en vez
-    // de usar pixeles fijos, para verse proporcionados tanto en un movil
-    // pequeno como en uno grande -- al ser un binding (no una asignacion
-    // puntual), se recalcula solo si la ventana cambia de tamano.
-    readonly property real referenceWidth: 400
-    readonly property real scaleFactor: Math.max(0.85, Math.min(1.3, width / referenceWidth))
+    // Letra de toda la app: los controles la heredan de aqui. El tamano se elige
+    // en Ajustes.
+    font.family: theme.fontFamily
+    font.pixelSize: theme.uiSize
+    color: theme.background
+
+    // Para los controles que se usan tal cual (casillas, desplegables...).
+    palette {
+        window: theme.background
+        windowText: theme.foreground
+        base: theme.background
+        text: theme.foreground
+        button: theme.background
+        buttonText: theme.accent
+        light: Qt.alpha(theme.accent, 0.3)
+        midlight: Qt.alpha(theme.accent, 0.2)
+        mid: theme.accent
+        dark: theme.accent
+        highlight: theme.accent
+        highlightedText: theme.background
+    }
 
     visible: true
     title: "Templar"
@@ -59,17 +72,17 @@ ApplicationWindow {
     // Los Dialog/Popup (SettingsDialog, NewChatDialog, ...) no necesitan
     // nada aparte -- QtQuick Controls ya los cierra solo con el boton atras
     // (closePolicy: Popup.CloseOnEscape se dispara tambien con Key_Back).
-    // Solo interceptamos por debajo de ChatListPage (stackView.depth > 2,
-    // es decir "estoy dentro de un chat"): ahi hacemos pop() a la lista en
-    // vez de salir. En ChatListPage (depth 2) o LoginPage (depth 1) se deja
-    // el comportamiento por defecto -- salir de la app, igual que cualquier
-    // pantalla "raiz" en Android -- para no reaparecer en el login estando
-    // aun conectados. Solo aplica en movil: en escritorio la X de la
-    // ventana debe cerrar sin mas, pase lo que pase en el stack.
+    // Dentro de un chat (depth > 2) se vuelve a la lista. En la lista la app
+    // pasa a segundo plano en vez de cerrarse: cerrarla corta la conexion y
+    // deja de recibir mensajes. En el login se sale normalmente. Solo en
+    // movil: en escritorio la X cierra sin mas.
     onClosing: (close) => {
         if (isMobilePlatform && stackView.depth > 2) {
             close.accepted = false
             stackView.pop()
+        } else if (isMobilePlatform && controller.loggedIn) {
+            close.accepted = false
+            controller.moveToBackground()
         }
     }
 
@@ -82,5 +95,49 @@ ApplicationWindow {
         id: stackView
         anchors.fill: parent
         initialItem: "LoginPage.qml"
+    }
+
+    function openConversation(key, name, isGroup) {
+        if (stackView.currentItem && stackView.currentItem.peerKey === key) return
+        while (stackView.depth > 2) stackView.pop(StackView.Immediate)
+        stackView.push("ChatPage.qml", { peerName: name, peerKey: key, isGroup: isGroup })
+    }
+
+    ConfirmDialog {
+        id: certificateDialog
+        property bool changed: false
+        property string server: ""
+        // Sin tocar fuera por accidente: hay que decidir.
+        closePolicy: Popup.CloseOnEscape
+        tint: changed ? "#ff6b6b" : theme.accent
+        title: changed ? qsTr("EL CERTIFICADO HA CAMBIADO") : qsTr("Servidor sin verificar")
+        message: (changed
+            ? qsTr("%1 presenta un certificado distinto al de siempre. Puede que se haya reinstalado el servidor, o que alguien este interceptando la conexion para quedarse con tu contraseña. No sigas sin preguntar a quien lo administra.")
+            : qsTr("Es la primera vez que te conectas a %1 y su certificado no lo avala ninguna autoridad. Comprueba con quien lo administra que la huella es esta."))
+            .arg(server)
+        confirmText: qsTr("Confiar y conectar")
+        onAccepted: controller.acceptCertificate()
+        onRejected: controller.rejectCertificate()
+    }
+
+    Connections {
+        target: controller
+        // La sesion sobrevive a los cortes de red: solo se vuelve al login al
+        // salir de verdad.
+        function onLoggedInChanged() {
+            if (!controller.loggedIn) stackView.pop(null)
+        }
+        function onOpenConversationRequested(key, name, isGroup) {
+            window.openConversation(key, name, isGroup)
+        }
+        function onRemovedFromGroup(key) {
+            if (stackView.depth > 2 && stackView.currentItem.peerKey === key) stackView.pop()
+        }
+        function onCertificatePrompt(server, fingerprint, changed) {
+            certificateDialog.server = server
+            certificateDialog.detail = "SHA-256  " + fingerprint
+            certificateDialog.changed = changed
+            certificateDialog.open()
+        }
     }
 }

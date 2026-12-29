@@ -33,7 +33,17 @@ public class AppStateTracker implements Application.ActivityLifecycleCallbacks {
     @Override
     public void onActivityStarted(Activity activity) {
         startedCount++;
+        if (startedCount == 1) {
+            try {
+                nativeOnForeground();
+            } catch (UnsatisfiedLinkError e) {
+                // Primer arranque: el codigo nativo aun no esta cargado.
+            }
+        }
     }
+
+    // Implementado en ClientController.cpp: comprueba la conexion al volver.
+    private static native void nativeOnForeground();
 
     @Override
     public void onActivityStopped(Activity activity) {

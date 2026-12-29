@@ -112,15 +112,17 @@ int main(int argc, char* argv[]) {
 
     find<QLineEdit>(&alice, "usernameEdit")->setText("grp_alice");
     find<QLineEdit>(&alice, "passwordEdit")->setText("password123");
-    find<QPushButton>(&alice, "registerButton")->click();
+    clickWhenEnabled(&alice, "registerButton");
 
     find<QLineEdit>(&bob, "usernameEdit")->setText("grp_bob");
     find<QLineEdit>(&bob, "passwordEdit")->setText("password123");
-    find<QPushButton>(&bob, "registerButton")->click();
+    clickWhenEnabled(&bob, "registerButton");
     QTest::qWait(500);
 
-    find<QPushButton>(&alice, "loginButton")->click();
-    find<QPushButton>(&bob, "loginButton")->click();
+    clickWhenEnabled(&alice, "loginButton");
+    clickWhenEnabled(&bob, "loginButton");
+    (void)waitForChatPage(&alice);
+    (void)waitForChatPage(&bob);
     QTest::qWait(500);
 
     // --- Alice y bob se conocen primero por chat 1-a-1 (para que bob
@@ -252,7 +254,8 @@ int main(int argc, char* argv[]) {
 
     find<QLineEdit>(&bobReconnected, "usernameEdit")->setText("grp_bob");
     find<QLineEdit>(&bobReconnected, "passwordEdit")->setText("password123");
-    find<QPushButton>(&bobReconnected, "loginButton")->click();
+    clickWhenEnabled(&bobReconnected, "loginButton");
+    (void)waitForChatPage(&bobReconnected);
     QTest::qWait(800);
 
     auto* bobReconnectedList = find<QListWidget>(&bobReconnected, "conversationList");

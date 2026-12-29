@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QAbstractListModel>
+#include <QSet>
 #include <QString>
+#include <QStringList>
 #include <vector>
 
 namespace templar::phone {
@@ -24,6 +26,8 @@ class ConversationListModel : public QAbstractListModel {
     IsGroupRole,
     OnlineRole,
     UnreadRole,
+    PreviewRole,   // ultimo mensaje, en una linea
+    LastTimeRole,  // su hora (segundos), 0 si no hay ninguno
   };
 
   explicit ConversationListModel(QObject* parent = nullptr);
@@ -53,11 +57,17 @@ class ConversationListModel : public QAbstractListModel {
   // Q_INVOKABLE.
   Q_INVOKABLE bool isOnline(const QString& key) const;
 
-  // Quita todas las entradas de grupo (no las de chats 1-a-1) -- se llama
-  // al recibir un MyGroups fresco al iniciar sesion, para que un grupo del
-  // que ya no soy miembro (me expulsaron, sali, o se borro mientras estaba
-  // desconectado) desaparezca de la lista igual que en el escritorio.
-  void removeGroups();
+  // Quita los grupos que ya no estan en `keys` (la lista fresca del servidor).
+  void removeGroupsExcept(const QSet<QString>& keys);
+
+  // Actualiza el ultimo mensaje y recoloca la fila: lo mas reciente, arriba.
+  void setPreview(const QString& key, const QString& text, qint64 time);
+
+  // Claves de los chats 1-a-1.
+  QStringList peerKeys() const;
+  // Sin conexion no se sabe quien esta: mejor gris que un verde viejo.
+  void setAllPeersOffline();
+
 
   // Vacia el modelo entero (grupos Y chats 1-a-1) -- se llama al
   // desconectar, para que los chats de una cuenta no se queden pegados en
@@ -95,11 +105,15 @@ class ConversationListModel : public QAbstractListModel {
     bool isGroup = false;
     bool online = false;
     int unreadCount = 0;
+    QString preview;
+    qint64 lastTime = 0;
     QString admin;
     QStringList members;
   };
 
   int indexOfKey(const QString& key) const;
+  // "Sistema" siempre al final; el resto por hora del ultimo mensaje.
+  static bool comesBefore(const Entry& a, const Entry& b);
 
   std::vector<Entry> entries_;
 };

@@ -1,5 +1,7 @@
 #include "ConversationListModel.hpp"
 
+#include <algorithm>
+
 namespace templar::phone {
 
 ConversationListModel::ConversationListModel(QObject* parent) : QAbstractListModel(parent) {}
@@ -25,6 +27,10 @@ QVariant ConversationListModel::data(const QModelIndex& index, int role) const {
       return e.online;
     case UnreadRole:
       return e.unreadCount;
+    case PreviewRole:
+      return e.preview;
+    case LastTimeRole:
+      return e.lastTime;
     default:
       return {};
   }
@@ -37,6 +43,8 @@ QHash<int, QByteArray> ConversationListModel::roleNames() const {
       {IsGroupRole, "isGroup"},
       {OnlineRole, "online"},
       {UnreadRole, "unread"},
+      {PreviewRole, "preview"},
+      {LastTimeRole, "lastTime"},
   };
 }
 
@@ -61,13 +69,15 @@ bool ConversationListModel::upsert(const QString& key, const QString& name, bool
     return false;
   }
 
-  int row = static_cast<int>(entries_.size());
-  beginInsertRows(QModelIndex(), row, row);
   Entry e;
   e.key = key;
   e.name = name;
   e.isGroup = isGroup;
-  entries_.push_back(e);
+  auto pos = std::find_if(entries_.begin(), entries_.end(),
+                          [&e](const Entry& other) { return comesBefore(e, other); });
+  int row = static_cast<int>(pos - entries_.begin());
+  beginInsertRows(QModelIndex(), row, row);
+  entries_.insert(pos, e);
   endInsertRows();
   return true;
 }
@@ -98,13 +108,54 @@ void ConversationListModel::setUnreadCount(const QString& key, int count) {
   emit dataChanged(mi, mi, {UnreadRole});
 }
 
-void ConversationListModel::removeGroups() {
+bool ConversationListModel::comesBefore(const Entry& a, const Entry& b) {
+  if (a.key.isEmpty() != b.key.isEmpty()) return b.key.isEmpty();
+  return a.lastTime > b.lastTime;
+}
+
+void ConversationListModel::setPreview(const QString& key, const QString& text, qint64 time) {
+  int idx = indexOfKey(key);
+  if (idx < 0) return;
+  Entry& e = entries_[static_cast<size_t>(idx)];
+  if (e.preview == text && e.lastTime == time) return;
+  e.preview = text;
+  e.lastTime = time;
+  emit dataChanged(index(idx), index(idx), {PreviewRole, LastTimeRole});
+
+  const Entry moved = e;
+  int target = 0;
+  for (int i = 0; i < static_cast<int>(entries_.size()); ++i) {
+    if (i != idx && !comesBefore(moved, entries_[static_cast<size_t>(i)])) ++target;
+  }
+  if (target == idx) return;
+  // beginMoveRows cuenta el destino antes de quitar la fila de su sitio.
+  beginMoveRows(QModelIndex(), idx, idx, QModelIndex(), target > idx ? target + 1 : target);
+  entries_.erase(entries_.begin() + idx);
+  entries_.insert(entries_.begin() + target, moved);
+  endMoveRows();
+}
+
+QStringList ConversationListModel::peerKeys() const {
+  QStringList keys;
+  for (const Entry& e : entries_) {
+    if (!e.isGroup) keys << e.key;
+  }
+  return keys;
+}
+
+void ConversationListModel::setAllPeersOffline() {
+  for (const QString& key : peerKeys()) {
+    if (!key.isEmpty()) setOnline(key, false);
+  }
+}
+
+void ConversationListModel::removeGroupsExcept(const QSet<QString>& keys) {
   for (int i = static_cast<int>(entries_.size()) - 1; i >= 0; --i) {
-    if (entries_[static_cast<size_t>(i)].isGroup) {
-      beginRemoveRows(QModelIndex(), i, i);
-      entries_.erase(entries_.begin() + i);
-      endRemoveRows();
-    }
+    const Entry& e = entries_[static_cast<size_t>(i)];
+    if (!e.isGroup || keys.contains(e.key)) continue;
+    beginRemoveRows(QModelIndex(), i, i);
+    entries_.erase(entries_.begin() + i);
+    endRemoveRows();
   }
 }
 

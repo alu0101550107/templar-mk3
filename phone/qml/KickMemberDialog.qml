@@ -14,20 +14,19 @@ Dialog {
 
     modal: true
     anchors.centerIn: parent
-    width: Math.min(parent ? parent.width - 40 : 300, 300)
+    width: Math.min(parent ? parent.width - 32 : 300, 420)
 
     background: Rectangle {
         color: theme.background
         border.color: theme.accent
         border.width: 1
-        radius: 4
     }
 
     header: Label {
         text: qsTr("Expulsar miembro")
         color: theme.accent
         font.bold: true
-        font.family: "JetBrains Mono"
+        font.family: theme.fontFamily
         padding: 12
     }
 
@@ -80,7 +79,7 @@ Dialog {
                 contentItem: Label {
                     text: modelData
                     color: theme.foreground
-                    font.family: "JetBrains Mono"
+                    font.family: theme.fontFamily
                     leftPadding: radio.indicator.width + 8
                     verticalAlignment: Text.AlignVCenter
                 }
@@ -89,8 +88,8 @@ Dialog {
 
         Label {
             text: qsTr("(no hay otros miembros que expulsar)")
-            color: "#666666"
-            font.pixelSize: 11
+            color: theme.systemMessage
+            font.pixelSize: theme.smallSize
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
             visible: dialog.membersModel.length === 0

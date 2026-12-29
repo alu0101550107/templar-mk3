@@ -9,7 +9,7 @@ import QtQuick.Controls
 // fijos aqui tambien en vez de inventarles un campo de Theme que no existe.
 ItemDelegate {
     id: control
-    font.family: "JetBrains Mono"
+    font.family: theme.fontFamily
 
     contentItem: Text {
         text: control.text

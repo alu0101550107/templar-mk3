@@ -56,9 +56,35 @@ llama automaticamente cada vez que hay bytes nuevos en el socket. El
 llegado mas de un frame completo de golpe.
 
 `connectToServer()` no dispara `connected()` en cuanto el TCP conecta --
-espera al *handshake* TLS completo Y a que la comprobacion TOFU pase
-(`onEncrypted()`, ver [03-servidor.md](03-servidor.md) para el porque). Solo
-entonces emite la señal `connected()` que el resto del programa escucha.
+espera al *handshake* TLS completo Y a que el certificado sea de fiar
+(`onEncrypted()`). Solo entonces emite la señal `connected()` que el resto
+del programa escucha:
+
+- **Avalado por una autoridad** (Let's Encrypt): se acepta, y en
+  `known_hosts.txt` queda la marca `CA`. Si ese servidor presenta despues un
+  autofirmado, se avisa igual que con un cambio de huella.
+- **Autofirmado nuevo o distinto al de siempre**: se cierra la conexion sin
+  enviar nada y se emite `certificateNeedsTrust`. La interfaz enseña la
+  huella y solo `trustCertificateAndReconnect()` la guarda y reconecta.
+- **En loopback** (127.0.0.1) se confia sin preguntar.
+
+Una conexion muerta se detecta con keepalive TCP y `TCP_USER_TIMEOUT`; el
+handshake tiene 15 s de limite.
+
+## OutboundQueue: una sola cola de salida
+
+`client/src/OutboundQueue.hpp`/`.cpp`. Todo lo que se cifra pasa por aqui, en
+orden. Si no hay sesion con el destinatario, la cola pide su bundle y espera:
+como `PrekeyBundle` no dice de quien es, solo puede haber una peticion en
+curso. Asi dos mensajes seguidos a un contacto nuevo salen los dos, y un
+grupo con varios miembros nuevos no mezcla sus bundles.
+
+## AttachmentLink: el historial guardado no es HTML de fiar
+
+`client/src/AttachmentLink.hpp`/`.cpp`. Los adjuntos se guardan en el
+historial como un enlace HTML. Al pintarlo nunca se usa ese HTML: se analiza
+de forma estricta y se vuelve a generar. Si no encaja exactamente, se enseña
+como texto, y lo que escribe un contacto no puede colar etiquetas.
 
 ## CryptoEngine: el puente entre la cripto pura y la red
 
@@ -116,8 +142,8 @@ porque es poco habitual:
    esa base de datos en RAM.
 3. Tras cada mutacion, `persistToDisk()` vuelve a serializar la base de
    datos entera (`sqlite3_serialize`), la cifra, y la escribe a disco de
-   forma atomica (archivo temporal + `rename`, para que un corte de luz a
-   mitad de escritura no deje el archivo corrupto).
+   forma atomica (`QSaveFile`: si la escritura falla o se corta, el archivo
+   anterior sigue intacto).
 
 Tablas: `identity` (las claves privadas de X3DH), `sessions` (el estado
 serializado de cada `DoubleRatchet`, uno por peer), `history` (cada linea de
@@ -125,6 +151,10 @@ chat, con `conversation_key` -- username del peer, o id de grupo, o `""`
 para el log de sistema), `unread_counts`, `known_groups` (ver
 [05-grupos.md](05-grupos.md)), `one_time_prekeys` (la mitad PRIVADA de las
 OTPK propias, hasta que se consuman).
+
+El nombre del archivo lleva un sufijo hash del usuario, para que dos nombres
+parecidos no compartan almacen. Uno con el nombre antiguo se adopta si la
+contraseña lo abre.
 
 `migrateSchema()` es el mecanismo para cuando el formato de una tabla
 cambia entre versiones del programa: usa `PRAGMA table_info(tabla)` para
@@ -162,3 +192,26 @@ cargar el historial al loguear...) y siempre es seguro llamarla aunque esa
 conversacion ya este listada -- comprueba `listedKeys_` y no hace nada si
 ya estaba. Esto evita que cada sitio que "podria ser la primera vez que se
 ve a este peer" tenga que llevar la cuenta el mismo de si ya la anadio o no.
+
+## El cliente movil: ClientController
+
+`phone/src/ClientController.{hpp,cpp}` hace en el movil lo que `MainWindow`
+en el escritorio, sin widgets: expone propiedades y metodos a QML. Dos
+estados que conviene no confundir:
+
+- `loggedIn`: hay una sesion abierta. Sobrevive a los cortes de red, asi que
+  el chat sigue en pantalla.
+- `online`: ahora mismo hay conexion y login hecho.
+
+Al perder la conexion reintenta a los 1, 2, 5, 10, 30 y 60 s, y de inmediato
+si el sistema avisa de que vuelve la red o la app pasa a primer plano. Para
+poder repetir el login, la contraseña se queda en memoria (nunca en disco)
+hasta cerrar sesion. El protocolo no tiene ping: para saber si la conexion
+sigue viva se manda un `LookupUser` del propio usuario y se espera 8 s.
+
+El escritorio no reconecta solo.
+
+El aspecto es el de una terminal: JetBrains Mono, lineas de barrido, cada
+mensaje como `[hora] nombre>` y color propio para cada lado. El tamaño de
+letra (`ThemeController::textSize`, de 13 a 24) se cambia en Ajustes; los
+controles tactiles miden 48 px como minimo.

@@ -39,6 +39,8 @@ qt6_add_executable(templar_phone
   ${CMAKE_SOURCE_DIR}/client/src/CryptoEngine.cpp
   ${CMAKE_SOURCE_DIR}/client/src/LocalStore.cpp
   ${CMAKE_SOURCE_DIR}/client/src/MessagePayload.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/OutboundQueue.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/AttachmentLink.cpp
   ${CMAKE_SOURCE_DIR}/client/src/Theme.cpp
   ${CMAKE_SOURCE_DIR}/client/src/Language.cpp
   ${CMAKE_SOURCE_DIR}/client/src/UpdateChecker.cpp
@@ -61,6 +63,8 @@ if(TEMPLAR_DEBUG_LOGGING)
 endif()
 
 if(ANDROID)
+  math(EXPR _templar_version_code
+    "${PROJECT_VERSION_MAJOR} * 10000 + ${PROJECT_VERSION_MINOR} * 100 + ${PROJECT_VERSION_PATCH}")
   # Manifest propio (android/AndroidManifest.xml) en vez del que genera Qt
   # por defecto -- solo para fijar el package id y el nombre visible de la
   # app ("Templar" en vez del generico "org.qtproject.example.templar_phone").
@@ -73,6 +77,10 @@ if(ANDROID)
     # implemente como caracteristica real en vez de dejarlo como efecto
     # secundario no gestionado.
     QT_ANDROID_TARGET_SDK_VERSION 34
+    # Salen de la version del CMakeLists.txt raiz (1.0.7 -> 10007). Android
+    # rechaza una actualizacion con un codigo menor que el instalado.
+    QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
+    QT_ANDROID_VERSION_CODE ${_templar_version_code}
   )
 
   # NetworkManager usa QSslSocket (TLS) -- el backend TLS de Qt para
@@ -127,6 +135,12 @@ qt6_add_qml_module(templar_phone
     qml/AddMemberDialog.qml
     qml/KickMemberDialog.qml
     qml/EmojiPicker.qml
+    qml/TemplarBanner.qml
+    qml/TemplarStatus.qml
+    qml/TemplarMenu.qml
+    qml/TemplarScanlines.qml
+    qml/ConfirmDialog.qml
+    qml/MessageDelegate.qml
   RESOURCES
     # Copias propias de los assets del escritorio (client/resources/): cada
     # modulo QML gestiona sus propios recursos, no hay una forma limpia de
@@ -135,13 +149,18 @@ qt6_add_qml_module(templar_phone
     # logo pre-desenfocado (ImageMagick, radio ~20px) en vez de desenfocado
     # en tiempo real via shader -- mismo resultado visual, sin depender de
     # que MultiEffect renderice bien en cada dispositivo.
-    qml/assets/great_helmet_logo.png
     qml/assets/great_helmet_logo_blurred.png
     # Subset de Noto Sans Symbols2 (OFL-1.1) con solo los glifos de icono
     # que usa la app -- ver client/resources/icons/NOTICE.md. Empaquetado
     # para que los iconos se vean igual en cualquier movil, sin depender
     # de que el sistema tenga esos codepoints en su fuente por defecto.
     qml/assets/templar-icons.ttf
+    # JetBrains Mono (OFL-1.1, ver JetBrainsMono-OFL.txt), recortada a latin,
+    # griego, cirilico y simbolos de terminal.
+    qml/assets/JetBrainsMono-Regular.ttf
+    qml/assets/JetBrainsMono-Bold.ttf
+    qml/assets/JetBrainsMono-OFL.txt
+    qml/assets/scanlines.png
 )
 
 target_link_libraries(templar_phone PRIVATE
@@ -153,6 +172,29 @@ target_link_libraries(templar_phone PRIVATE
   Qt6::Network
   templar_sqlite3
 )
+
+# Prueba de integracion del cliente movil -- ver tests/phone_smoke.cpp.
+# Requiere un templar_server real corriendo.
+if(NOT ANDROID)
+  find_package(Qt6 REQUIRED COMPONENTS Test)
+  qt6_add_executable(templar_phone_smoke
+    tests/phone_smoke.cpp
+    src/ClientController.cpp
+    src/ConversationListModel.cpp
+    src/ChatHistoryModel.cpp
+    src/DebugLog.cpp
+    ${CMAKE_SOURCE_DIR}/client/src/NetworkManager.cpp
+    ${CMAKE_SOURCE_DIR}/client/src/CryptoEngine.cpp
+    ${CMAKE_SOURCE_DIR}/client/src/LocalStore.cpp
+    ${CMAKE_SOURCE_DIR}/client/src/MessagePayload.cpp
+    ${CMAKE_SOURCE_DIR}/client/src/OutboundQueue.cpp
+    ${CMAKE_SOURCE_DIR}/client/src/AttachmentLink.cpp
+    ${CMAKE_SOURCE_DIR}/client/src/Language.cpp
+  )
+  target_include_directories(templar_phone_smoke PRIVATE src ${CMAKE_SOURCE_DIR}/client/src)
+  target_link_libraries(templar_phone_smoke PRIVATE
+    templar_common templar_crypto Qt6::Gui Qt6::Network Qt6::Test templar_sqlite3)
+endif()
 
 # i18n -- mismo criterio que client/CMakeLists.txt (ver el comentario de
 # alli): lupdate es un paso manual (templar_phone_lupdate), lrelease corre en

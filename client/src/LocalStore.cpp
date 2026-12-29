@@ -1,8 +1,10 @@
 #include "LocalStore.hpp"
 
 #include <QByteArray>
+#include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
+#include <QSaveFile>
 #include <QStandardPaths>
 #include <QString>
 
@@ -80,7 +82,7 @@ void LocalStore::lock() {
   sodium_memzero(key_.data(), key_.size());
 }
 
-std::string LocalStore::filePathFor(const std::string& username) const {
+std::string LocalStore::filePathFor(const std::string& username, bool legacy) const {
   QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
   QDir().mkpath(dir);
 
@@ -91,6 +93,13 @@ std::string LocalStore::filePathFor(const std::string& username) const {
     safe += ok ? QChar(c) : QChar('_');
   }
   if (safe.isEmpty()) safe = "usuario";
+  // "a b" y "a_b" acababan en el mismo archivo. Si hubo que sustituir algo, se
+  // anade un resumen del nombre real; los nombres normales no cambian.
+  if (!legacy && safe.toStdString() != username) {
+    const QByteArray hash =
+        QCryptographicHash::hash(QByteArray::fromStdString(username), QCryptographicHash::Sha256);
+    safe += "-" + QString::fromLatin1(hash.toHex().left(16));
+  }
 
   return (dir + "/" + safe + ".tdb").toStdString();
 }
@@ -242,7 +251,27 @@ void LocalStore::migrateSchema() {
 UnlockResult LocalStore::unlock(const std::string& username, const std::string& password) {
   lock();
 
-  filePath_ = filePathFor(username);
+  const std::string path = filePathFor(username);
+  const std::string legacyPath = filePathFor(username, /*legacy=*/true);
+  if (path != legacyPath && !QFile::exists(QString::fromStdString(path)) &&
+      QFile::exists(QString::fromStdString(legacyPath))) {
+    // Guardado con el nombre antiguo. Puede ser de otra cuenta con la que
+    // chocaba: solo se adopta si nuestra contrasena lo abre.
+    filePath_ = legacyPath;
+    if (unlockCurrentFile(password) == UnlockResult::LoadedExisting) {
+      filePath_ = path;
+      persistToDisk();
+      QFile::remove(QString::fromStdString(legacyPath));
+      return UnlockResult::LoadedExisting;
+    }
+    lock();
+  }
+
+  filePath_ = path;
+  return unlockCurrentFile(password);
+}
+
+UnlockResult LocalStore::unlockCurrentFile(const std::string& password) {
   QFile file(QString::fromStdString(filePath_));
 
   if (!file.exists()) {
@@ -352,25 +381,22 @@ void LocalStore::persistToDisk() {
   ciphertext.resize(ciphertextLen);
   sodium_memzero(plaintext.data(), plaintext.size());
 
-  // Escritura atomica (temporal + rename) para no dejar el almacen a medio
-  // escribir si el proceso muere en mitad de la operacion.
+  // QSaveFile escribe en un temporal, lo vuelca a disco y sustituye el bueno
+  // de una sola vez, y solo si TODO se escribio bien. Antes se borraba el
+  // bueno primero y sin mirar los errores: con el disco lleno o un corte se
+  // perdian la identidad y el historial.
   QString finalPath = QString::fromStdString(filePath_);
-  QString tmpPath = finalPath + ".tmp";
-
-  QFile tmp(tmpPath);
-  if (!tmp.open(QIODevice::WriteOnly | QIODevice::Truncate)) {
-    throw std::runtime_error("LocalStore: no se pudo escribir el archivo temporal");
+  QSaveFile out(finalPath);
+  if (!out.open(QIODevice::WriteOnly)) {
+    throw std::runtime_error("LocalStore: no se pudo escribir el almacen local");
   }
-  tmp.write(kMagic, sizeof(kMagic));
-  tmp.write(reinterpret_cast<const char*>(salt_.data()), salt_.size());
-  tmp.write(reinterpret_cast<const char*>(nonce), sizeof(nonce));
-  tmp.write(reinterpret_cast<const char*>(ciphertext.data()),
-           static_cast<qint64>(ciphertext.size()));
-  tmp.close();
-
-  QFile::remove(finalPath);
-  if (!QFile::rename(tmpPath, finalPath)) {
-    throw std::runtime_error("LocalStore: no se pudo reemplazar el almacen local");
+  out.write(kMagic, sizeof(kMagic));
+  out.write(reinterpret_cast<const char*>(salt_.data()), salt_.size());
+  out.write(reinterpret_cast<const char*>(nonce), sizeof(nonce));
+  out.write(reinterpret_cast<const char*>(ciphertext.data()),
+            static_cast<qint64>(ciphertext.size()));
+  if (!out.commit()) {  // falla tambien si fallo cualquiera de los write()
+    throw std::runtime_error("LocalStore: no se pudo guardar el almacen local (¿disco lleno?)");
   }
 }
 
@@ -593,15 +619,17 @@ std::vector<std::string> LocalStore::loadKnownGroupKeys() {
   return out;
 }
 
-void LocalStore::saveOneTimePrekey(const Bytes& publicKey, const Bytes& secretKey) {
-  Stmt s(db_, "INSERT OR IGNORE INTO one_time_prekeys (public_key, secret_key) VALUES (?, ?);");
-  bindBlob(s, 1, publicKey.data(), publicKey.size());
-  bindBlob(s, 2, secretKey.data(), secretKey.size());
-  if (sqlite3_step(s) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("LocalStore: saveOneTimePrekey fallo: ") +
-                             sqlite3_errmsg(db_));
+void LocalStore::saveOneTimePrekeys(const std::vector<std::pair<Bytes, Bytes>>& keyPairs) {
+  for (const auto& [publicKey, secretKey] : keyPairs) {
+    Stmt s(db_, "INSERT OR IGNORE INTO one_time_prekeys (public_key, secret_key) VALUES (?, ?);");
+    bindBlob(s, 1, publicKey.data(), publicKey.size());
+    bindBlob(s, 2, secretKey.data(), secretKey.size());
+    if (sqlite3_step(s) != SQLITE_DONE) {
+      throw std::runtime_error(std::string("LocalStore: saveOneTimePrekeys fallo: ") +
+                               sqlite3_errmsg(db_));
+    }
   }
-  persistToDisk();
+  persistToDisk();  // una vez para todas: cada volcado cifra el almacen entero
 }
 
 size_t LocalStore::countOneTimePrekeys() {

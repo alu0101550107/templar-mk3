@@ -1,4 +1,5 @@
 #include <QDebug>
+#include <QFontDatabase>
 #include <QGuiApplication>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
@@ -36,6 +37,13 @@ int main(int argc, char* argv[]) {
   if (language != templar::Language::Spanish &&
       translator.load(QStringLiteral(":/i18n/templar_phone_%1.qm").arg(templar::languageCode(language)))) {
     QCoreApplication::installTranslator(&translator);
+  }
+
+  // Android no trae JetBrains Mono: sin empaquetarla, la app salia con la letra
+  // del sistema, que no es monoespaciada.
+  for (const char* file : {"JetBrainsMono-Regular.ttf", "JetBrainsMono-Bold.ttf"}) {
+    QFontDatabase::addApplicationFont(
+        QStringLiteral(":/qt/qml/Templar/qml/assets/") + QLatin1String(file));
   }
 
   templar::phone::ClientController controller;

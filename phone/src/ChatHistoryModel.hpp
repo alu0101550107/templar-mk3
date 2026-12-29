@@ -55,6 +55,15 @@ class ChatHistoryModel : public QAbstractListModel {
     DateSectionRole,
     ReplyToSenderRole,
     ReplyToTextRole,
+    // Texto listo para Text.StyledText: escapado, con sus espacios y saltos
+    // de linea, y las direcciones http(s) convertidas en enlaces.
+    BodyRole,
+    // Adjunto: "download", "selffile" o "" -- ver AttachmentLink.
+    LinkKindRole,
+    LinkTargetRole,
+    LinkLabelRole,
+    // false si la linea continua otra del mismo autor: sin repetir cabecera.
+    ShowHeaderRole,
   };
 
   explicit ChatHistoryModel(QObject* parent = nullptr);

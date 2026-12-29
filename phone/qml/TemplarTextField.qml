@@ -11,16 +11,19 @@ TextField {
     id: control
 
     color: theme.foreground
-    placeholderTextColor: "#888888"
+    placeholderTextColor: theme.systemMessage
     selectionColor: theme.accent
     selectedTextColor: theme.background
-    font.family: "JetBrains Mono"
+    font.family: theme.fontFamily
+    font.pixelSize: theme.uiSize
+    implicitHeight: 48
+    verticalAlignment: TextInput.AlignVCenter
+    leftPadding: 12
 
     background: Rectangle {
         // #8C000000 = rgba(0, 0, 0, 140) -- el mismo tono fijo que usa Theme.cpp
         color: "#8c000000"
         border.color: theme.accent
         border.width: 1
-        radius: 2
     }
 }

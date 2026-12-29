@@ -63,23 +63,31 @@ Page {
         page.searchMatches = query.length > 0 ? controller.history.findMatches(query) : []
         page.searchMatchPos = page.searchMatches.length > 0 ? 0 : -1
         if (page.searchMatchPos >= 0) {
-            historyView.positionViewAtIndex(page.searchMatches[page.searchMatchPos], ListView.Center)
+            showMatch()
         }
+    }
+
+    function showMatch() {
+        historyView.followEnd = false
+        historyView.positionViewAtIndex(page.searchMatches[page.searchMatchPos], ListView.Center)
     }
 
     function searchNext() {
         if (page.searchMatches.length === 0) return
         page.searchMatchPos = (page.searchMatchPos + 1) % page.searchMatches.length
-        historyView.positionViewAtIndex(page.searchMatches[page.searchMatchPos], ListView.Center)
+        showMatch()
     }
 
     function searchPrev() {
         if (page.searchMatches.length === 0) return
         page.searchMatchPos = (page.searchMatchPos - 1 + page.searchMatches.length) % page.searchMatches.length
-        historyView.positionViewAtIndex(page.searchMatches[page.searchMatchPos], ListView.Center)
+        showMatch()
     }
 
+    property int memberCount: 0
+
     function refreshAdminStatus() {
+        memberCount = page.isGroup ? controller.groupMembers(page.peerKey).length : 0
         isGroupAdmin = page.isGroup && controller.groupAdmin(page.peerKey) === controller.username
     }
 
@@ -129,7 +137,7 @@ Page {
 
     TemplarBackground {
         anchors.fill: parent
-        logoOpacity: 0.12  // mismo valor que chatBackground_ en escritorio
+        logoOpacity: 0.07  // el texto va encima, a todo el ancho: que no estorbe
     }
 
     // Fuente de iconos propia, empaquetada en el binario (ver
@@ -147,7 +155,7 @@ Page {
         // comporta como un desplegable, igual que en el escritorio (ahi se
         // posiciona justo encima de emojiButton_).
         x: (page.width - width) / 2
-        y: page.height - height - 68
+        y: page.height - height - composer.height - 24
         onEmojiSelected: function (emoji) { messageField.insert(messageField.cursorPosition, emoji) }
     }
 
@@ -166,99 +174,108 @@ Page {
         onAccepted: controller.sendFile(page.peerKey, selectedFile)
     }
 
+    ConfirmDialog {
+        id: leaveDialog
+        title: qsTr("Salir del grupo")
+        message: qsTr("¿Salir de '%1'? Para volver a entrar te tendran que invitar otra vez.").arg(page.peerName)
+        confirmText: qsTr("Salir")
+        tint: "#ff6b6b"
+        onAccepted: {
+            if (controller.leaveGroup(page.peerKey)) page.StackView.view.pop()
+        }
+    }
+
+    TemplarMenu {
+        id: messageMenu
+        property string text: ""
+        property string who: ""
+        property bool canReply: false
+
+        Action {
+            text: qsTr("Copiar")
+            onTriggered: controller.copyText(messageMenu.text)
+        }
+        Action {
+            text: qsTr("Responder")
+            enabled: messageMenu.canReply
+            onTriggered: page.replyTo(messageMenu.who, messageMenu.text)
+        }
+    }
+
+    function replyTo(who, text) {
+        controller.startReply(who, page.truncatedForQuote(text))
+        messageField.forceActiveFocus()
+    }
+
     header: TemplarToolBar {
         RowLayout {
             anchors.fill: parent
-            anchors.leftMargin: 12
-            anchors.rightMargin: 12
-            spacing: 4
+            anchors.leftMargin: 4
+            anchors.rightMargin: 4
+            spacing: 0
 
             TemplarButton {
-                // "<" a secas se ve como una caja rota en Android: el
-                // control auto-detecta si el texto es HTML, y un "<" suelto
-                // se interpreta como el inicio de una etiqueta invalida.
-                // Una flecha de verdad no tiene ese problema.
                 text: "←"
-                font.pixelSize: 20
-                implicitWidth: 36
+                font.pixelSize: 22
                 flat: true
                 onClicked: page.StackView.view.pop()
             }
 
-            // Nombre + punto de presencia centrados como una unidad: un
-            // hueco a cada lado del mismo ancho (uno con el punto dentro,
-            // el otro vacio) para que el Label de en medio quede centrado
-            // en el mismo sitio tenga o no punto (grupo vs. chat 1-a-1) --
-            // mismo truco que el ListView de ChatListPage.qml.
-            Item {
-                Layout.preferredWidth: 18
-                visible: !page.isGroup
+            ColumnLayout {
+                Layout.fillWidth: true
+                Layout.leftMargin: 4
+                spacing: 0
 
-                Rectangle {
-                    width: 10
-                    height: 10
-                    radius: 5
-                    anchors.right: parent.right
-                    anchors.verticalCenter: parent.verticalCenter
-                    color: page.peerOnline ? "#2ecc71" : "#777777"
+                Label {
+                    text: page.title
+                    textFormat: Text.PlainText
+                    font.bold: true
+                    color: page.peerKey === "" ? theme.systemMessage : theme.peerMessage
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
+                }
+                Label {
+                    text: page.peerKey === "" ? qsTr("registro local")
+                        : page.peerKey === controller.username ? qsTr("notas, solo en este movil")
+                        : page.isGroup ? qsTr("CANAL CIFRADO · %1 miembros").arg(page.memberCount)
+                        : qsTr("CANAL CIFRADO · %1").arg(page.peerOnline ? qsTr("en linea") : qsTr("ausente"))
+                    font.pixelSize: theme.smallSize
+                    color: theme.systemMessage
+                    elide: Text.ElideRight
+                    Layout.fillWidth: true
                 }
             }
 
-            Label {
-                text: page.title
-                font.family: "JetBrains Mono"
-                font.bold: true
-                color: theme.accent
-                elide: Text.ElideRight
-                Layout.fillWidth: true
-                horizontalAlignment: Text.AlignHCenter
-            }
-
-            Item {
-                Layout.preferredWidth: 18
-                visible: !page.isGroup
-            }
-
             TemplarButton {
-                text: "🔎"
-                font.pixelSize: 16
-                implicitWidth: 36
+                text: "\uE001"  // lupa -- ver build_icon_font.py
+                font.family: iconFont.name
+                font.pixelSize: 22
                 flat: true
                 onClicked: page.toggleSearchBar()
             }
-
-            // +/- solo visibles para el admin de un grupo -- si no son
-            // visibles, este hueco vacio conserva el mismo ancho que el
-            // boton de atras para que el titulo se mantenga centrado en el
-            // caso normal (chat 1-a-1 o miembro no-admin).
-            Item {
-                Layout.preferredWidth: 36
-                visible: !page.isGroupAdmin
-            }
             TemplarButton {
-                text: "+"
-                font.pixelSize: 18
-                implicitWidth: 36
-                visible: page.isGroupAdmin
-                onClicked: addMemberDialog.open()
-            }
-            TemplarButton {
-                text: "-"
-                font.pixelSize: 18
-                implicitWidth: 36
-                visible: page.isGroupAdmin
-                onClicked: kickMemberDialog.open()
-            }
-            TemplarButton {
-                // A diferencia de +/- (solo admin), salir del grupo lo
-                // puede hacer cualquier miembro -- mismo criterio que
-                // leaveGroupButton_ en el escritorio.
-                text: qsTr("Salir")
-                font.pixelSize: 11
+                text: "…"
+                font.pixelSize: 22
+                flat: true
                 visible: page.isGroup
-                onClicked: {
-                    controller.leaveGroup(page.peerKey)
-                    page.StackView.view.pop()
+                onClicked: groupMenu.popup(this, 0, height)
+
+                TemplarMenu {
+                    id: groupMenu
+                    Action {
+                        text: qsTr("Anadir miembro")
+                        enabled: page.isGroupAdmin
+                        onTriggered: addMemberDialog.open()
+                    }
+                    Action {
+                        text: qsTr("Expulsar miembro")
+                        enabled: page.isGroupAdmin
+                        onTriggered: kickMemberDialog.open()
+                    }
+                    Action {
+                        text: qsTr("Salir del grupo")
+                        onTriggered: leaveDialog.open()
+                    }
                 }
             }
         }
@@ -270,12 +287,12 @@ Page {
     function sendCurrentMessage() {
         var text = messageField.text.trim()
         if (text.length === 0) return
-        if (page.isGroup) {
-            controller.sendGroupMessage(page.peerKey, text)
-        } else {
-            controller.sendMessage(page.peerKey, text)
-        }
+        var accepted = page.isGroup ? controller.sendGroupMessage(page.peerKey, text)
+                                    : controller.sendMessage(page.peerKey, text)
+        // Sin conexion el texto se queda donde estaba.
+        if (!accepted) return
         messageField.clear()
+        historyView.scrollToEnd()
         // Por si el foco se movio igualmente (p.ej. al pulsar Enviar) --
         // recuperarlo aqui mantiene el teclado abierto para el siguiente
         // mensaje en vez de tener que volver a tocar el campo cada vez.
@@ -284,8 +301,12 @@ Page {
 
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 12
+        anchors.margins: 8
         spacing: 8
+
+        TemplarStatus {
+            Layout.fillWidth: true
+        }
 
         RowLayout {
             Layout.fillWidth: true
@@ -304,23 +325,20 @@ Page {
                     ? (page.searchMatchPos + 1) + "/" + page.searchMatches.length
                     : (searchField.text.length > 0 ? qsTr("sin resultados") : "")
                 color: theme.systemMessage
-                font.pixelSize: 11
+                font.pixelSize: theme.smallSize
             }
             TemplarButton {
                 text: "↑"
-                implicitWidth: 32
                 flat: true
                 onClicked: page.searchPrev()
             }
             TemplarButton {
                 text: "↓"
-                implicitWidth: 32
                 flat: true
                 onClicked: page.searchNext()
             }
             TemplarButton {
                 text: "✕"
-                implicitWidth: 32
                 flat: true
                 onClicked: page.closeSearchBar()
             }
@@ -353,185 +371,62 @@ Page {
                     anchors.horizontalCenter: parent.horizontalCenter
                     anchors.bottom: parent.bottom
                     visible: section.length > 0
-                    text: section
-                    font.family: "JetBrains Mono"
-                    font.italic: true
-                    font.pixelSize: 11
+                    text: "── " + section + " ──"
+                    font.family: theme.fontFamily
+                    font.pixelSize: theme.smallSize
                     color: theme.systemMessage
                 }
             }
 
-            // Autoscroll: cada linea nueva (propia o recibida) deja la
-            // vista pegada al final, igual que un chat normal. Qt.callLater
-            // en vez de llamarlo directo: el alto de un delegate con texto
-            // envuelto (RichText multilinea) no esta recalculado todavia en
-            // el momento exacto de este evento, asi que llamarlo sin
-            // demora se queda corto. Tambien reacciona a heightChanged: al
-            // abrirse el teclado la lista se encoge (sigue siendo
-            // Layout.fillHeight dentro de la Column) sin que cambie el
-            // numero de mensajes, y sin esto habia que bajar a mano cada
-            // vez que se escribia.
-            onCountChanged: Qt.callLater(positionViewAtEnd)
-            onHeightChanged: Qt.callLater(positionViewAtEnd)
+            // Se sigue el final solo si ya se estaba en el: leyendo mensajes
+            // antiguos, uno nuevo no debe arrancar al lector de donde esta.
+            // Qt.callLater porque el alto de un texto envuelto aun no esta
+            // recalculado en este momento. heightChanged: al abrirse el
+            // teclado la lista encoge sin que cambie el numero de mensajes.
+            property bool followEnd: true
+            property int unseen: 0
+            property int knownCount: 0
 
-            // Mismo formato (y mismo truco de tabla HTML) que
-            // MainWindow::formatLine en el escritorio: "[HH:MM] Usuario:"
-            // en una celda que nunca envuelve, el mensaje en la celda de al
-            // lado -- asi, si el mensaje ocupa varias lineas (por ser largo
-            // y envolver, o por saltos de linea reales), el texto queda
-            // alineado bajo si mismo en vez de irse al margen izquierdo
-            // como si fuera un mensaje nuevo. Un unico Label con RichText
-            // en vez de 3 Labels en RowLayout: con 3 columnas separadas el
-            // mensaje quedaba a una altura distinta de la del nick en
-            // cuanto envolvia, porque cada Label calculaba su propio alto
-            // por su cuenta -- la tabla los resuelve juntos, como una unica
-            // unidad.
-            delegate: Label {
-                id: msgLabel
-                width: ListView.view.width
-                wrapMode: Text.Wrap
-                textFormat: Text.RichText
-                font.family: "JetBrains Mono"
-                topPadding: 2
-                bottomPadding: 2
-                leftPadding: 4
-                rightPadding: 4
-                color: theme.foreground
-                // Solo el enlace "Descargar" de un FileBlobPointer trae
-                // rawHtml=true -- lo generamos nosotros mismos a proposito
-                // (ver ClientController::onFileBlobPointerReceived), asi
-                // que aqui se deja pasar tal cual en vez de escaparlo.
-                onLinkActivated: function(link) {
-                    if (link.indexOf("templar-download:") === 0) {
-                        controller.startBlobDownload(link.substring("templar-download:".length))
-                    } else if (link.indexOf("templar-selffile:") === 0) {
-                        controller.openSelfFile(decodeURIComponent(link.substring("templar-selffile:".length)))
-                    }
+            function scrollToEnd() {
+                followEnd = true
+                unseen = 0
+                Qt.callLater(positionViewAtEnd)
+            }
+
+            onMovementEnded: {
+                followEnd = atYEnd
+                if (atYEnd) unseen = 0
+            }
+            onCountChanged: {
+                if (followEnd) Qt.callLater(positionViewAtEnd)
+                else if (count > knownCount) unseen += count - knownCount
+                knownCount = count
+            }
+            onHeightChanged: if (followEnd) Qt.callLater(positionViewAtEnd)
+            onContentHeightChanged: if (followEnd && !moving) Qt.callLater(positionViewAtEnd)
+
+            delegate: MessageDelegate {
+                highlighted: page.searchMatchPos >= 0 &&
+                             page.searchMatches[page.searchMatchPos] === index
+                onReplyRequested: page.replyTo(who, text)
+                onMenuRequested: {
+                    messageMenu.text = linkKind === "" ? text : linkLabel
+                    messageMenu.who = who
+                    messageMenu.canReply = canReply
+                    messageMenu.popup()
                 }
+            }
 
-                // Vuelve a x:0 sola en cuanto se suelta el dedo (ver
-                // DragHandler.onActiveChanged) -- solo mientras el gesto
-                // esta activo se mueve sin animar, para que siga el dedo
-                // sin retraso.
-                Behavior on x {
-                    enabled: !dragHandler.active
-                    NumberAnimation { duration: 150; easing.type: Easing.OutQuad }
-                }
+            TemplarScanlines { anchors.fill: parent }
 
-                // Icono de responder, revelado a la izquierda del mensaje
-                // segun se desliza -- hijo de msgLabel (no un hermano) para
-                // que se mueva CON el, mismo efecto visual que WhatsApp sin
-                // necesitar una capa de fondo aparte.
-                Text {
-                    text: "↩"
-                    font.pixelSize: 18
-                    color: theme.accent
-                    anchors.verticalCenter: parent.verticalCenter
-                    x: -32
-                    opacity: Math.max(0, Math.min(1, msgLabel.x / 48))
-                }
-
-                // Deslizar hacia la derecha para responder -- mismo gesto
-                // que WhatsApp: siempre vuelve a x:0 al soltar (nunca se
-                // queda "abierto"), y si se paso del umbral en el momento
-                // de soltar, se activa startReply con este mensaje. Solo en
-                // mensajes de texto propios/del interlocutor -- ni Sistema
-                // (kind 0) ni un rawHtml (enlace de descarga) tiene sentido
-                // citarlo, mismo criterio que el icono ↩ en formatLine del
-                // escritorio.
-                DragHandler {
-                    id: dragHandler
-                    target: msgLabel
-                    enabled: model.kind !== 0 && !model.rawHtml
-                    xAxis.enabled: true
-                    yAxis.enabled: false
-                    xAxis.minimum: 0
-                    xAxis.maximum: 72
-                    onActiveChanged: {
-                        if (!dragHandler.active) {
-                            if (msgLabel.x > 48) {
-                                controller.startReply(model.who, page.truncatedForQuote(model.text))
-                            }
-                            msgLabel.x = 0
-                        }
-                    }
-                }
-
-                text: {
-                    var prefix = ""
-                    if (model.timestamp > 0) {
-                        var hhmm = Qt.formatDateTime(new Date(model.timestamp * 1000), "HH:mm")
-                        prefix = "<span style='color:" + theme.systemMessage + ";'>[" + hhmm + "] </span>"
-                    }
-
-                    // Escapado manual (< > &) -- RichText interpreta el
-                    // texto como HTML, asi que sin esto un mensaje con "<"
-                    // saldria mal (o, en el peor caso, con marcado roto).
-                    // Se aplica tanto al cuerpo como a model.who (nombre de
-                    // quien mando el mensaje): el servidor no valida el
-                    // charset de un username (solo longitud), asi que sin
-                    // escapar esto tambien, una cuenta con un nombre tipo
-                    // "</b><a href=...>" podria inyectar marcado/enlaces en
-                    // la vista de chat de cualquiera con quien hable --
-                    // mismo criterio que ya aplica el cliente de escritorio
-                    // (MainWindow.cpp, .toHtmlEscaped() sobre "who" siempre,
-                    // independientemente de rawHtml).
-                    function escapeHtml(s) {
-                        return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
-                    }
-
-                    var who = escapeHtml(model.who)
-                    // Saltos de linea reales como <br> -- solo tiene sentido
-                    // sobre el cuerpo del mensaje, no sobre el nombre.
-                    var body = model.rawHtml ? model.text : escapeHtml(model.text).replace(/\n/g, "<br>")
-
-                    // Resalta la busqueda en el mensaje que la barra de
-                    // busqueda tiene enfocado ahora mismo -- equivalente
-                    // movil del resaltado de seleccion que QTextEdit::find()
-                    // pinta solo -- en el escritorio (ver el comentario de
-                    // searchMatches mas arriba: aqui la "coincidencia" es
-                    // el mensaje entero, esto solo marca el texto dentro).
-                    // Sobre `body` ya escapado (busca despues de escapar),
-                    // asi que una busqueda que contenga literalmente "<",
-                    // ">" o "&" puede no pintarse aunque el mensaje siga
-                    // localizandose bien (eso lo resuelve ChatHistoryModel::
-                    // findMatches sobre el texto plano).
-                    if (!model.rawHtml && page.searchMatchPos >= 0 &&
-                            page.searchMatches[page.searchMatchPos] === index &&
-                            searchField.text.length > 0) {
-                        var escapedQuery = searchField.text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")
-                        body = body.replace(new RegExp(escapedQuery, "gi"),
-                            function(m) { return "<span style='background-color:" + theme.accent +
-                                "; color:" + theme.background + ";'>" + m + "</span>" })
-                    }
-
-                    // Cita del mensaje al que se responde, si lo hay --
-                    // DESPUES del resaltado de busqueda de arriba (para no
-                    // marcar/afectar el contenido de la cita), bloque con
-                    // borde izquierdo por encima del cuerpo, mismo patron
-                    // visual que MainWindow::formatLine en el escritorio.
-                    if (model.replyToText.length > 0) {
-                        body = "<div style='border-left: 3px solid " + theme.accent +
-                               "; padding-left: 6px; margin-bottom: 2px; color: " +
-                               theme.systemMessage + ";'><b>" + escapeHtml(model.replyToSender) +
-                               ":</b> " + escapeHtml(model.replyToText) + "</div>" + body
-                    }
-
-                    var leftCell, rightCell
-                    if (model.kind === 0) {
-                        leftCell = prefix
-                        rightCell = "<i style='color:" + theme.systemMessage + ";'>[" + qsTr("SISTEMA") + "] " + body + "</i>"
-                    } else {
-                        var nameColor = model.kind === 1 ? theme.ownMessage : theme.peerMessage
-                        leftCell = prefix + "<b style='color:" + nameColor + ";'>" + who + ":</b>"
-                        rightCell = body
-                    }
-
-                    return "<table style='margin:0;' cellspacing='0' cellpadding='0'><tr>" +
-                           "<td style='white-space:nowrap; vertical-align:top; padding-right:6px;'>" +
-                           leftCell + "</td><td style='vertical-align:top;'>" + rightCell +
-                           "</td></tr></table>"
-                }
+            TemplarButton {
+                anchors.right: parent.right
+                anchors.bottom: parent.bottom
+                anchors.margins: 8
+                visible: !historyView.followEnd
+                filled: true
+                text: historyView.unseen > 0 ? "↓ " + historyView.unseen : "↓"
+                onClicked: historyView.scrollToEnd()
             }
         }
 
@@ -542,7 +437,7 @@ Page {
             text: controller.fileTransferStatus
             visible: text.length > 0
             color: theme.systemMessage
-            font.pixelSize: 11
+            font.pixelSize: theme.smallSize
             wrapMode: Text.WordWrap
             Layout.fillWidth: true
         }
@@ -567,59 +462,130 @@ Page {
             Label {
                 text: qsTr("Respondiendo a %1: %2")
                     .arg(controller.pendingReplySender).arg(controller.pendingReplyText)
+                textFormat: Text.PlainText
                 wrapMode: Text.WordWrap
-                color: theme.foreground
+                maximumLineCount: 2
+                elide: Text.ElideRight
+                font.pixelSize: theme.smallSize
+                color: theme.systemMessage
                 Layout.fillWidth: true
             }
             TemplarButton {
                 text: "✕"
-                implicitWidth: 32
                 flat: true
                 onClicked: controller.cancelReply()
             }
         }
 
         RowLayout {
+            id: composer
             Layout.fillWidth: true
-            spacing: 8
+            spacing: 6
             // "Sistema" (peerKey vacio) es solo lectura -- mismo criterio
             // que isRealChat en MainWindow::onConversationSelected del
             // escritorio.
             visible: page.peerKey !== ""
 
-            TemplarTextField {
-                id: messageField
-                placeholderText: qsTr("Mensaje...")
+            // Crece con el texto hasta unas cinco lineas; despues se desplaza.
+            Rectangle {
                 Layout.fillWidth: true
-                onAccepted: page.sendCurrentMessage()
+                Layout.preferredHeight: Math.max(48, Math.min(messageField.implicitHeight,
+                                                              theme.textSize * 7))
+                color: "#8c000000"
+                border.color: theme.accent
+                border.width: 1
+
+                Text {
+                    id: prompt
+                    x: 10
+                    y: messageField.topPadding
+                    text: ">"
+                    font: messageField.font
+                    color: theme.ownMessage
+                }
+
+                ScrollView {
+                    anchors.fill: parent
+                    anchors.leftMargin: prompt.x + prompt.width
+                    ScrollBar.horizontal.policy: ScrollBar.AlwaysOff
+
+                    TextArea {
+                        id: messageField
+                        placeholderText: qsTr("Mensaje...")
+                        placeholderTextColor: theme.systemMessage
+                        wrapMode: TextArea.Wrap
+                        textFormat: TextEdit.PlainText
+                        color: theme.ownMessage
+                        selectionColor: theme.accent
+                        selectedTextColor: theme.background
+                        font.family: theme.fontFamily
+                        font.pixelSize: theme.textSize
+                        topPadding: Math.max(8, (48 - contentMetrics.height) / 2)
+                        bottomPadding: topPadding
+                        leftPadding: 8
+                        background: null
+
+                        FontMetrics { id: contentMetrics; font: messageField.font }
+
+                        // Cursor de bloque, como en una terminal.
+                        cursorDelegate: Rectangle {
+                            id: cursor
+                            width: contentMetrics.averageCharacterWidth
+                            color: theme.ownMessage
+                            visible: messageField.activeFocus
+                            SequentialAnimation on opacity {
+                                running: cursor.visible
+                                loops: Animation.Infinite
+                                PropertyAction { value: 0.75 }
+                                PauseAnimation { duration: 530 }
+                                PropertyAction { value: 0 }
+                                PauseAnimation { duration: 530 }
+                            }
+                        }
+
+                        // En el movil, Intro hace un salto de linea (se envia
+                        // con el boton); con teclado de verdad, envia.
+                        Keys.onPressed: (event) => {
+                            var enter = event.key === Qt.Key_Return || event.key === Qt.Key_Enter
+                            if (enter && Qt.platform.os !== "android"
+                                    && !(event.modifiers & Qt.ShiftModifier)) {
+                                event.accepted = true
+                                page.sendCurrentMessage()
+                            }
+                        }
+                    }
+                }
             }
+
             TemplarButton {
-                id: emojiButton
-                text: "😀"
-                implicitWidth: 36
-                onClicked: emojiPicker.open()
-            }
-            TemplarButton {
-                text: "📎"
-                implicitWidth: 36
-                onClicked: fileDialog.open()
-            }
-            TemplarButton {
-                text: "📷"
-                implicitWidth: 36
-                onClicked: controller.capturePhoto(page.peerKey)
+                text: "+"
+                font.pixelSize: 22
+                Layout.alignment: Qt.AlignBottom
+                onClicked: attachMenu.popup(this, 0, -attachMenu.implicitHeight)
+
+                TemplarMenu {
+                    id: attachMenu
+                    Action {
+                        text: qsTr("Emoji")
+                        onTriggered: emojiPicker.open()
+                    }
+                    Action {
+                        text: qsTr("Archivo")
+                        onTriggered: fileDialog.open()
+                    }
+                    Action {
+                        text: qsTr("Foto")
+                        onTriggered: controller.capturePhoto(page.peerKey)
+                    }
+                }
             }
             TemplarButton {
                 text: "➤"
                 font.family: iconFont.name
-                // Mismo alto que emojiButton/attachButton/photoButton (la
-                // fuente de icono tiene metricas de linea distintas a la de
-                // los demas, por eso hace falta fijarlo a mano en vez de
-                // dejarlo en automatico) pero mas ancho -- es el boton que
-                // se pulsa mas a menudo al escribir, conviene que el area
-                // tocable sea comoda.
-                implicitWidth: 64
-                implicitHeight: emojiButton.implicitHeight
+                font.pixelSize: 20
+                implicitWidth: 56
+                filled: true
+                Layout.alignment: Qt.AlignBottom
                 onClicked: page.sendCurrentMessage()
             }
         }

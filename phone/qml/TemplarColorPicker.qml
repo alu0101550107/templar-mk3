@@ -14,7 +14,7 @@ Dialog {
     id: picker
     modal: true
     anchors.centerIn: parent
-    width: Math.min(parent ? parent.width - 40 : 300, 300)
+    width: Math.min(parent ? parent.width - 32 : 300, 420)
 
     // Color de entrada/salida: se fija antes de abrir (pickColor() en
     // SettingsDialog.qml) y se lee despues de aceptar.
@@ -39,14 +39,13 @@ Dialog {
         color: theme.background
         border.color: theme.accent
         border.width: 1
-        radius: 4
     }
 
     header: Label {
         text: qsTr("Elegir color")
         color: theme.accent
         font.bold: true
-        font.family: "JetBrains Mono"
+        font.family: theme.fontFamily
         padding: 12
     }
 
@@ -75,7 +74,6 @@ Dialog {
         Rectangle {
             Layout.fillWidth: true
             Layout.preferredHeight: 40
-            radius: 4
             color: Qt.rgba(picker.r, picker.g, picker.b, 1.0)
             border.color: theme.accent
             border.width: 1
@@ -83,7 +81,7 @@ Dialog {
 
         RowLayout {
             Layout.fillWidth: true
-            Label { text: "R"; color: theme.foreground; font.family: "JetBrains Mono" }
+            Label { text: "R"; color: theme.foreground; font.family: theme.fontFamily }
             TemplarSlider {
                 from: 0; to: 1
                 value: picker.r
@@ -93,7 +91,7 @@ Dialog {
         }
         RowLayout {
             Layout.fillWidth: true
-            Label { text: "G"; color: theme.foreground; font.family: "JetBrains Mono" }
+            Label { text: "G"; color: theme.foreground; font.family: theme.fontFamily }
             TemplarSlider {
                 from: 0; to: 1
                 value: picker.g
@@ -103,7 +101,7 @@ Dialog {
         }
         RowLayout {
             Layout.fillWidth: true
-            Label { text: "B"; color: theme.foreground; font.family: "JetBrains Mono" }
+            Label { text: "B"; color: theme.foreground; font.family: theme.fontFamily }
             TemplarSlider {
                 from: 0; to: 1
                 value: picker.b

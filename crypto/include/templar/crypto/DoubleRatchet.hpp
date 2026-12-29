@@ -70,6 +70,7 @@ class DoubleRatchet {
   // archivo -- ver MessagePayload en el cliente para el pequeno framing
   // interno que distingue uno de otro dentro de este plaintext.
   RatchetMessage encrypt(const Bytes& plaintext);
+  // Si el mensaje no es autentico lanza y el estado queda como estaba.
   Bytes decrypt(const RatchetMessage& msg);
 
   // Vuelca TODO el estado (claves de cadena, claves saltadas pendientes,
@@ -89,6 +90,7 @@ class DoubleRatchet {
 
   void dhRatchetStep(const unsigned char theirNewDhPub[crypto_box_PUBLICKEYBYTES]);
   void skipMessageKeys(uint32_t until);
+  Bytes decryptAdvancing(const RatchetMessage& msg);
   std::optional<MessageKey> tryPopSkippedKey(const RatchetHeader& header);
   Bytes fullAd(const RatchetHeader& header) const;
 

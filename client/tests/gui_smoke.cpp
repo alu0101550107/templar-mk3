@@ -99,16 +99,18 @@ int main(int argc, char* argv[]) {
     // --- Registrar ---
     find<QLineEdit>(&alice, "usernameEdit")->setText("gui_alice");
     find<QLineEdit>(&alice, "passwordEdit")->setText("password123");
-    find<QPushButton>(&alice, "registerButton")->click();
+    clickWhenEnabled(&alice, "registerButton");
 
     find<QLineEdit>(&bob, "usernameEdit")->setText("gui_bob");
     find<QLineEdit>(&bob, "passwordEdit")->setText("password123");
-    find<QPushButton>(&bob, "registerButton")->click();
+    clickWhenEnabled(&bob, "registerButton");
     QTest::qWait(500);
 
     // --- Iniciar sesion ---
-    find<QPushButton>(&alice, "loginButton")->click();
-    find<QPushButton>(&bob, "loginButton")->click();
+    clickWhenEnabled(&alice, "loginButton");
+    clickWhenEnabled(&bob, "loginButton");
+    (void)waitForChatPage(&alice);
+    (void)waitForChatPage(&bob);
     QTest::qWait(500);
 
     check(find<QTextEdit>(&alice, "chatView") != nullptr, "alice debe tener la pantalla de chat");

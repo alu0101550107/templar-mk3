@@ -11,8 +11,16 @@ import QtQuick.Controls
 Button {
     id: control
 
+    property color tint: theme.accent
+    property bool filled: false   // accion principal: relleno en reposo
+
+    // 48 es el minimo que recomienda Android para acertar con el dedo.
+    implicitWidth: Math.max(48, contentItem.implicitWidth + 24)
+    implicitHeight: 48
+
     hoverEnabled: true
-    font.family: "JetBrains Mono"
+    font.family: theme.fontFamily
+    font.pixelSize: theme.uiSize
 
     // Sin esto, tocar CUALQUIER boton le roba el foco al campo de texto
     // activo -- y en Android perder el foco de un campo de texto cierra el
@@ -24,15 +32,21 @@ Button {
     contentItem: Text {
         text: control.text
         font: control.font
-        color: (control.down || control.hovered) ? theme.background : theme.accent
+        // Solo fondo relleno al pulsar: "hovered" se queda activo en tactil
+        // tras levantar el dedo y el boton parecia seguir pulsado.
+        color: control.down || control.filled ? theme.background : control.tint
+        opacity: control.enabled ? 1 : 0.4
+        elide: Text.ElideRight
         horizontalAlignment: Text.AlignHCenter
         verticalAlignment: Text.AlignVCenter
     }
 
     background: Rectangle {
-        color: control.down ? theme.foreground : (control.hovered ? theme.accent : "transparent")
-        border.color: theme.accent
-        border.width: 1
-        radius: 2
+        color: control.down ? theme.foreground
+             : control.filled ? control.tint
+             : control.hovered ? Qt.alpha(control.tint, 0.15) : "transparent"
+        opacity: control.enabled ? 1 : 0.4
+        border.color: control.tint
+        border.width: control.flat ? 0 : 1
     }
 }

@@ -23,6 +23,7 @@
 #   ANDROID_SDK_ROOT (p.ej. ~/Android/Sdk)
 #   ANDROID_NDK_ROOT (p.ej. ~/Android/Sdk/ndk/27.2.12479018)
 #   JAVA17_HOME      (p.ej. /usr/lib/jvm/java-17-openjdk)
+#   TEMPLAR_KEYSTORE, TEMPLAR_KEY_ALIAS, TEMPLAR_KEYSTORE_PASS (clave de firma)
 
 set -euo pipefail
 
@@ -134,7 +135,7 @@ fi
 if [ -z "${JAVA17_HOME:-}" ] || [ ! -x "$JAVA17_HOME/bin/java" ]; then
   echo "No se encontro un JDK 17 instalado (hace falta EXACTAMENTE para el paso de" >&2
   echo "empaquetado del APK -- ver phone/BUILD.md seccion 1.3, JDK mas nuevo rompe" >&2
-  echo "compileDebugJavaWithJavac con un error de jlink)." >&2
+  echo "compileReleaseJavaWithJavac con un error de jlink)." >&2
   echo "Instalalo (Arch: sudo pacman -S jdk17-openjdk / Debian-Ubuntu: sudo apt-get" >&2
   echo "install openjdk-17-jdk), o si ya lo tienes en otra ruta:" >&2
   echo "    JAVA17_HOME=/ruta/al/jdk17 $0" >&2
@@ -149,24 +150,41 @@ cmake -S "$SCRIPT_DIR" -B "$BUILD_DIR" \
   -DQT_HOST_PATH="$QT_HOST_DIR" \
   -DANDROID_SDK_ROOT="$ANDROID_SDK_ROOT" \
   -DANDROID_NDK_ROOT="$ANDROID_NDK_ROOT" \
-  -DCMAKE_BUILD_TYPE=Debug \
+  -DCMAKE_BUILD_TYPE=Release \
   -DTEMPLAR_BUILD_PHONE=ON
 
 # --- Compilar + generar el APK ---
 echo "==> Compilando templar_phone y generando el APK (puede tardar varios minutos)..."
-# ANDROID_USER_HOME fijado a mano: sin esto, si XDG_CONFIG_HOME esta definido
-# (lo esta en algunas sesiones), Gradle busca/crea el debug.keystore en
-# $XDG_CONFIG_HOME/.android en vez de ~/.android, firma el APK con OTRA clave y
-# Android rechaza la actualizacion sobre la app ya instalada ("conflicto con un
-# paquete"). Ya paso de verdad con la v1.0.6.
 JAVA_HOME="$JAVA17_HOME" ANDROID_USER_HOME="$HOME/.android" \
   cmake --build "$BUILD_DIR" --target templar_phone_make_apk -j"$(nproc)"
 
-APK_PATH="$BUILD_DIR/phone/android-build/build/outputs/apk/debug/android-build-debug.apk"
-if [ ! -f "$APK_PATH" ]; then
-  echo "La compilacion no genero el APK esperado en $APK_PATH" >&2
+UNSIGNED_APK="$BUILD_DIR/phone/android-build/build/outputs/apk/release/android-build-release-unsigned.apk"
+if [ ! -f "$UNSIGNED_APK" ]; then
+  echo "La compilacion no genero el APK esperado en $UNSIGNED_APK" >&2
   exit 1
 fi
+
+# --- Firmar ---
+# Tiene que ser SIEMPRE la misma clave: Android rechaza actualizar una app
+# instalada con otra firma ("conflicto con un paquete", ya paso con la
+# v1.0.6). Las versiones publicadas llevan la de ~/.android/debug.keystore,
+# asi que es la que se usa por defecto. Si no esta, se para en vez de crear
+# una nueva.
+KEYSTORE="${TEMPLAR_KEYSTORE:-$HOME/.android/debug.keystore}"
+KEY_ALIAS="${TEMPLAR_KEY_ALIAS:-androiddebugkey}"
+export TEMPLAR_KEYSTORE_PASS="${TEMPLAR_KEYSTORE_PASS:-android}"
+if [ ! -f "$KEYSTORE" ]; then
+  echo "No se encuentra la clave de firma en $KEYSTORE." >&2
+  echo "Sin la clave de siempre, el APK no se podra instalar como actualizacion." >&2
+  exit 1
+fi
+BUILD_TOOLS="$(find "$ANDROID_SDK_ROOT/build-tools" -maxdepth 1 -mindepth 1 -type d | sort -V | tail -n1)"
+APK_PATH="$BUILD_DIR/templar.apk"
+echo "==> Firmando con $KEYSTORE..."
+rm -f "$APK_PATH"
+"$BUILD_TOOLS/zipalign" -P 16 4 "$UNSIGNED_APK" "$APK_PATH"
+JAVA_HOME="$JAVA17_HOME" "$BUILD_TOOLS/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+  --ks-pass env:TEMPLAR_KEYSTORE_PASS "$APK_PATH"
 
 echo ""
 echo "Listo. APK generado en:"

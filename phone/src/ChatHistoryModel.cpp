@@ -2,10 +2,48 @@
 
 #include <QDateTime>
 #include <QLocale>
+#include <QRegularExpression>
 
+#include "AttachmentLink.hpp"
 #include "Language.hpp"
 
 namespace templar::phone {
+
+namespace {
+constexpr qint64 kSameBlockSeconds = 5 * 60;
+
+// StyledText junta los espacios seguidos, como HTML.
+QString styledFragment(const QString& plain) {
+  QString out = plain.toHtmlEscaped();
+  out.replace("  ", " &nbsp;");
+  out.replace("\n", "<br>");
+  return out;
+}
+
+QString styledBody(const QString& text) {
+  // Solo http(s) escrito tal cual: lo que se ve es exactamente lo que se abre.
+  static const QRegularExpression url("https?://[^\\s<>\"']*[^\\s<>\"'.,;:!?)\\]]",
+                                      QRegularExpression::CaseInsensitiveOption);
+  QString out;
+  qsizetype last = 0;
+  for (auto it = url.globalMatch(text); it.hasNext();) {
+    const QRegularExpressionMatch m = it.next();
+    out += styledFragment(text.mid(last, m.capturedStart() - last));
+    const QString escaped = m.captured().toHtmlEscaped();
+    out += "<a href=\"" + escaped + "\">" + escaped + "</a>";
+    last = m.capturedEnd();
+  }
+  return out + styledFragment(text.mid(last));
+}
+
+bool continuesBlock(const ChatLine& previous, const ChatLine& line) {
+  return line.kind != 0 && previous.kind == line.kind && previous.who == line.who &&
+         line.timestamp - previous.timestamp < kSameBlockSeconds &&
+         line.timestamp >= previous.timestamp &&
+         QDateTime::fromSecsSinceEpoch(previous.timestamp).date() ==
+             QDateTime::fromSecsSinceEpoch(line.timestamp).date();
+}
+}  // namespace
 
 ChatHistoryModel::ChatHistoryModel(QObject* parent) : QAbstractListModel(parent) {}
 
@@ -20,6 +58,22 @@ QVariant ChatHistoryModel::data(const QModelIndex& index, int role) const {
   }
   const ChatLine& line = lines_[static_cast<size_t>(index.row())];
   switch (role) {
+    case BodyRole:
+      return styledBody(line.text);
+    case LinkKindRole:
+    case LinkTargetRole:
+    case LinkLabelRole: {
+      if (!line.rawHtml) return QString();
+      const auto link = templar::client::AttachmentLink::parse(line.text);
+      if (!link) return QString();
+      if (role == LinkTargetRole) return link->target;
+      if (role == LinkLabelRole) return link->label;
+      return link->kind == templar::client::AttachmentLink::Kind::Download ? QString("download")
+                                                                           : QString("selffile");
+    }
+    case ShowHeaderRole:
+      return index.row() == 0 ||
+             !continuesBlock(lines_[static_cast<size_t>(index.row() - 1)], line);
     case KindRole:
       return line.kind;
     case WhoRole:
@@ -55,6 +109,11 @@ QHash<int, QByteArray> ChatHistoryModel::roleNames() const {
       {DateSectionRole, "dateSection"},
       {ReplyToSenderRole, "replyToSender"},
       {ReplyToTextRole, "replyToText"},
+      {BodyRole, "body"},
+      {LinkKindRole, "linkKind"},
+      {LinkTargetRole, "linkTarget"},
+      {LinkLabelRole, "linkLabel"},
+      {ShowHeaderRole, "showHeader"},
   };
 }
 

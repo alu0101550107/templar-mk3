@@ -20,6 +20,8 @@ add_executable(templar_client
   src/CryptoEngine.cpp
   src/MessagePayload.cpp
   src/MainWindow.cpp
+  src/OutboundQueue.cpp
+  src/AttachmentLink.cpp
   src/EmojiPicker.cpp
   src/BackgroundWidget.cpp
   src/LocalStore.cpp
@@ -131,6 +133,8 @@ add_executable(templar_gui_smoke
   src/CryptoEngine.cpp
   src/MessagePayload.cpp
   src/MainWindow.cpp
+  src/OutboundQueue.cpp
+  src/AttachmentLink.cpp
   src/EmojiPicker.cpp
   src/BackgroundWidget.cpp
   src/LocalStore.cpp
@@ -161,6 +165,8 @@ add_executable(templar_reregister_smoke
   src/CryptoEngine.cpp
   src/MessagePayload.cpp
   src/MainWindow.cpp
+  src/OutboundQueue.cpp
+  src/AttachmentLink.cpp
   src/EmojiPicker.cpp
   src/BackgroundWidget.cpp
   src/LocalStore.cpp
@@ -191,6 +197,8 @@ add_executable(templar_group_smoke
   src/CryptoEngine.cpp
   src/MessagePayload.cpp
   src/MainWindow.cpp
+  src/OutboundQueue.cpp
+  src/AttachmentLink.cpp
   src/EmojiPicker.cpp
   src/BackgroundWidget.cpp
   src/LocalStore.cpp
@@ -209,5 +217,23 @@ target_link_libraries(templar_group_smoke PRIVATE
   Qt6::Widgets
   Qt6::Network
   Qt6::Test
+  PkgConfig::SQLITE3
+)
+
+# Regresiones de seguridad y perdida de datos en el codigo comun a los dos
+# clientes -- ver client/tests/hardening_smoke.cpp. Requiere un templar_server.
+add_executable(templar_hardening_smoke
+  tests/hardening_smoke.cpp
+  src/AttachmentLink.cpp
+  src/CryptoEngine.cpp
+  src/LocalStore.cpp
+  src/NetworkManager.cpp
+)
+target_include_directories(templar_hardening_smoke PRIVATE src)
+target_link_libraries(templar_hardening_smoke PRIVATE
+  templar_common
+  templar_crypto
+  Qt6::Core
+  Qt6::Network
   PkgConfig::SQLITE3
 )

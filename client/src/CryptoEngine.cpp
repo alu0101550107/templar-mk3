@@ -135,11 +135,12 @@ Bytes CryptoEngine::decryptFirst(const std::string& peer, const Bytes& senderIde
 
   DoubleRatchet ratchet = DoubleRatchet::initAsReceiver(sk, signedPrekey_, ad);
 
+  // La sesion que ya hubiera con este peer solo se sustituye si el mensaje es
+  // autentico: un primer mensaje repetido o falso no debe cargarse la buena.
+  Bytes plaintext = ratchet.decrypt(unpackRatchetMessage(ciphertext));
   sessions_.erase(peer);
-  auto it = sessions_.emplace(peer, std::move(ratchet)).first;
-
-  RatchetMessage msg = unpackRatchetMessage(ciphertext);
-  return it->second.decrypt(msg);
+  sessions_.emplace(peer, std::move(ratchet));
+  return plaintext;
 }
 
 Bytes CryptoEngine::decryptNext(const std::string& peer, const Bytes& ciphertext) {

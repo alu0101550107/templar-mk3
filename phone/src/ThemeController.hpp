@@ -26,6 +26,14 @@ class ThemeController : public QObject {
   Q_PROPERTY(QColor peerMessage READ peerMessage WRITE setPeerMessage NOTIFY peerMessageChanged)
   Q_PROPERTY(
       QColor systemMessage READ systemMessage WRITE setSystemMessage NOTIFY systemMessageChanged)
+  // Tamano de la letra de los mensajes, en pixeles; el resto sale de el.
+  Q_PROPERTY(int textSize READ textSize WRITE setTextSize NOTIFY textSizeChanged)
+  // Botones, campos y titulos: crecen menos, o dejarian de caber.
+  Q_PROPERTY(int uiSize READ uiSize NOTIFY textSizeChanged)
+  Q_PROPERTY(int smallSize READ smallSize NOTIFY textSizeChanged)
+  Q_PROPERTY(int minTextSize READ minTextSize CONSTANT)
+  Q_PROPERTY(int maxTextSize READ maxTextSize CONSTANT)
+  Q_PROPERTY(int defaultTextSize READ defaultTextSize CONSTANT)
   Q_PROPERTY(QString fontFamily READ fontFamily NOTIFY fontFamilyChanged)
 
   // Valores por defecto, de solo lectura -- para el boton "Restaurar
@@ -48,6 +56,14 @@ class ThemeController : public QObject {
   QColor peerMessage() const { return theme_.peerMessage; }
   QColor systemMessage() const { return theme_.systemMessage; }
   QString fontFamily() const { return theme_.fontFamily; }
+
+  int textSize() const { return textSize_; }
+  int uiSize() const { return qMin(textSize_, 18); }
+  int smallSize() const { return qBound(12, textSize_ - 3, 16); }
+  int minTextSize() const { return 13; }
+  int maxTextSize() const { return 24; }
+  int defaultTextSize() const { return 16; }
+  void setTextSize(int value);
 
   void setBackground(const QColor& value);
   void setForeground(const QColor& value);
@@ -76,9 +92,11 @@ class ThemeController : public QObject {
   void peerMessageChanged();
   void systemMessageChanged();
   void fontFamilyChanged();
+  void textSizeChanged();
 
  private:
   templar::client::Theme theme_;
+  int textSize_ = 16;
   const templar::client::Theme defaults_;
 };
 

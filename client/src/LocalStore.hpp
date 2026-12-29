@@ -6,6 +6,7 @@
 #include <optional>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "templar/Wire.hpp"
@@ -167,7 +168,8 @@ class LocalStore {
   // ESTE cliente vea esa misma clave publica en un primer mensaje entrante
   // -- entonces se usa para la 4a DH de X3DH y se borra (un solo uso: si
   // se reusara, se perderia la propiedad de seguridad que aporta).
-  void saveOneTimePrekey(const Bytes& publicKey, const Bytes& secretKey);
+  // Pares (publica, secreta).
+  void saveOneTimePrekeys(const std::vector<std::pair<Bytes, Bytes>>& keyPairs);
   size_t countOneTimePrekeys();
   std::vector<Bytes> listOneTimePrekeyPublics();
   // Busca por clave publica, devuelve la privada y BORRA la fila si la
@@ -181,7 +183,9 @@ class LocalStore {
   void migrateSchema();
   void deriveKey(const std::string& password);
   void persistToDisk();
-  std::string filePathFor(const std::string& username) const;
+  UnlockResult unlockCurrentFile(const std::string& password);
+  // legacy: nombre que usaban las versiones anteriores (ver el .cpp).
+  std::string filePathFor(const std::string& username, bool legacy = false) const;
 
   sqlite3* db_ = nullptr;
   std::array<unsigned char, 32> key_{};

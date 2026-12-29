@@ -295,6 +295,16 @@ RatchetMessage DoubleRatchet::encrypt(const Bytes& plaintext) {
 }
 
 Bytes DoubleRatchet::decrypt(const RatchetMessage& msg) {
+  // Descifrar avanza las cadenas ANTES de poder comprobar la autenticidad. Se
+  // hace sobre una copia (como pide la especificacion de Signal): si no, un
+  // solo mensaje corrupto dejaba la conversacion rota para siempre.
+  DoubleRatchet next = *this;
+  Bytes plaintext = next.decryptAdvancing(msg);
+  *this = std::move(next);
+  return plaintext;
+}
+
+Bytes DoubleRatchet::decryptAdvancing(const RatchetMessage& msg) {
   if (auto skipped = tryPopSkippedKey(msg.header)) {
     Bytes pt = aeadDecrypt(*skipped, msg.ciphertext, fullAd(msg.header));
     sodium_memzero(skipped->data(), skipped->size());
@@ -312,6 +322,9 @@ Bytes DoubleRatchet::decrypt(const RatchetMessage& msg) {
 
   skipMessageKeys(msg.header.messageNumber);
 
+  if (!chainKeyRecv_) {
+    throw std::runtime_error("DoubleRatchet: mensaje sin cadena de recepcion (cabecera invalida)");
+  }
   auto [newCk, mk] = kdfChainKey(*chainKeyRecv_);
   chainKeyRecv_ = newCk;
   Nr_ += 1;

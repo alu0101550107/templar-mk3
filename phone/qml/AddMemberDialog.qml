@@ -13,20 +13,19 @@ Dialog {
 
     modal: true
     anchors.centerIn: parent
-    width: Math.min(parent ? parent.width - 40 : 300, 300)
+    width: Math.min(parent ? parent.width - 32 : 300, 420)
 
     background: Rectangle {
         color: theme.background
         border.color: theme.accent
         border.width: 1
-        radius: 4
     }
 
     header: Label {
         text: qsTr("Anadir miembro")
         color: theme.accent
         font.bold: true
-        font.family: "JetBrains Mono"
+        font.family: theme.fontFamily
         padding: 12
     }
 
@@ -63,6 +62,7 @@ Dialog {
 
         TemplarTextField {
             id: usernameField
+            inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
             placeholderText: qsTr("Usuario a invitar")
             Layout.fillWidth: true
             onAccepted: dialog.accept()

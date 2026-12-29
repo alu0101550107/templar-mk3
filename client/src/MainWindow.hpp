@@ -17,6 +17,7 @@
 #include "LocalStore.hpp"
 #include "MessagePayload.hpp"
 #include "NetworkManager.hpp"
+#include "OutboundQueue.hpp"
 #include "Theme.hpp"
 #include "UpdateChecker.hpp"
 #include "templar/crypto/FileCrypto.hpp"
@@ -148,6 +149,8 @@ class MainWindow : public QWidget {
   void onNetConnected();
   void onNetDisconnected();
   void onNetError(QString message);
+  void onCertificateNeedsTrust(const QString& host, quint16 port, const QString& fingerprint,
+                               bool changed);
   void onFrameReceived(templar::proto::MsgType type, templar::proto::Bytes payload);
 
   // Se dispara cuando updateChecker_ encuentra un release mas nuevo que
@@ -237,15 +240,9 @@ class MainWindow : public QWidget {
 
   // Registra la linea "propia" una sola vez y arranca el reparto (fan-out):
   // un SendGroupMsg independiente por cada miembro, cifrado con el canal
-  // 1-a-1 que ya exista (o se bootstree) con cada uno -- ver continueGroupFanout.
+  // 1-a-1 que ya exista (o se bootstree) con cada uno -- ver OutboundQueue.
   void sendGroupMessage(const std::string& groupId, const std::string& text);
-  // Procesa la cola de miembros pendientes de activeGroupFanout_ hasta
-  // vaciarla o hasta toparse con uno que necesite bootstrap X3DH (FetchPrekeyBundle),
-  // en cuyo caso se para a esperar la respuesta (ver case PrekeyBundle) y se
-  // reanuda desde ahi.
-  void continueGroupFanout();
-  void sendGroupCiphertextToServer(const std::string& groupId, const std::string& recipient,
-                                   const templar::proto::Bytes& ciphertext);
+  void fanOutToGroup(const std::string& groupId, const templar::proto::Bytes& payload);
 
   // Refresca la etiqueta "Grupo: N miembro(s) -- admin: X" y la visibilidad
   // de los botones Expulsar/Anadir miembro/Salir para la conversacion activa.
@@ -308,15 +305,13 @@ class MainWindow : public QWidget {
 
   void setConnectedUiState(bool connected);
   void setLoggedInUiState(bool loggedIn);
+  void setAuthInFlight(bool inFlight);
+  // Vacia lo que hubiera en pantalla de otra cuenta.
+  void clearAccountState();
   void setLoginError(const QString& message);
 
   templar::proto::Bytes buildRegisterPayload(const std::string& username,
                                              const std::string& password) const;
-
-  // Arma y manda el frame SendMsg de bajo nivel (mismo formato de red para
-  // texto normal y para cada paso de una transferencia de archivo -- el
-  // servidor ve exactamente el mismo tipo de blob opaco en ambos casos).
-  void sendEncryptedToServer(const std::string& peer, const templar::proto::Bytes& ciphertext);
 
   // --- Transferencia de archivos ---
   // El archivo se cifra UNA vez con una clave simetrica propia (ver
@@ -424,30 +419,15 @@ class MainWindow : public QWidget {
   Theme theme_;
   templar::UpdateChecker updateChecker_;
   std::string myUsername_;
-  std::string pendingLoginPassword_;
-  bool loggedIn_ = false;
+  // Todo lo que se cifra y se envia pasa por aqui, en orden -- ver
+  // OutboundQueue.hpp. Declarada despues de net_ y crypto_, que usa.
+  OutboundQueue outbox_{net_, crypto_};
+  // Cuenta a la que pertenecen la identidad y las sesiones de crypto_.
+  std::string cryptoOwner_;
 
-  struct PendingOutbound {
-    std::string peer;
-    // Vacio para un mensaje 1-a-1 normal; si no, indica que este bootstrap
-    // X3DH es un paso del fan-out de un mensaje de grupo, y hay que
-    // continuar la cola (continueGroupFanout) al terminar.
-    std::string groupId;
-    // Payload YA CODIFICADO (ver MessagePayload::encode*) -- quien crea
-    // este PendingOutbound decide que tipo de mensaje es (texto,
-    // FileBlobPointer...), aqui solo se cifra y se manda tal cual.
-    templar::proto::Bytes payload;
-    // Que mostrar en el historial PROPIO cuando este envio 1-a-1 complete
-    // (solo se usa si groupId esta vacio -- en un fan-out de grupo la
-    // linea propia ya se registro una vez al arrancar el fan-out).
-    QString ownLineText;
-    // Igual que ownLineText: solo se usan si groupId esta vacio, para que
-    // la linea propia que se registra al completar el bootstrap tambien
-    // lleve la cita si el mensaje original era una respuesta.
-    QString replyToSender;
-    QString replyToText;
-  };
-  std::optional<PendingOutbound> pendingOutbound_;
+  std::string pendingLoginPassword_;
+  std::string pendingLoginUsername_;
+  bool loggedIn_ = false;
 
   // --- Responder a un mensaje ---
   bool hasPendingReply_ = false;
@@ -476,13 +456,6 @@ class MainWindow : public QWidget {
   // CreateGroup y recibir GroupCreated (ver ese case) para invitarlos justo
   // despues de que el grupo exista de verdad.
   std::vector<std::string> pendingGroupInvitees_;
-  struct GroupFanout {
-    std::string groupId;
-    // Payload ya codificado -- mismo criterio que PendingOutbound::payload.
-    templar::proto::Bytes payload;
-    std::vector<std::string> remainingMembers;
-  };
-  std::optional<GroupFanout> activeGroupFanout_;
 
   // --- Navegacion ---
   QStackedWidget* stack_;

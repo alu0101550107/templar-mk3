@@ -47,6 +47,17 @@ bajo posible.
 ./build/client/templar_e2e_smoke 19999
 ```
 
+`client/tests/hardening_smoke.cpp` (certificados, enlaces de adjuntos, guardado
+en disco y cola de salida) y `phone/tests/phone_smoke.cpp` (`ClientController`
+sin QML, con un proxy propio que corta o enmudece la conexion para probar la
+reconexion) tambien necesitan servidor. El segundo se compila con
+`-DTEMPLAR_BUILD_PHONE=ON`:
+
+```bash
+./build/client/templar_hardening_smoke 19999
+./build/phone/templar_phone_smoke 19999
+```
+
 ### 3. GUI real: los mismos widgets que usaria una persona
 
 `client/tests/gui_smoke.cpp`, `client/tests/group_smoke.cpp`,

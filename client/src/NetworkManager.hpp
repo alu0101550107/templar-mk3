@@ -3,6 +3,7 @@
 #include <QObject>
 #include <QSslCertificate>
 #include <QSslSocket>
+#include <QTimer>
 
 #include "templar/Protocol.hpp"
 
@@ -12,9 +13,10 @@ namespace templar::client {
 // siempre va cifrada con TLS. Si el certificado del servidor es autofirmado
 // (servidor casero sin CA publica detras), la confianza se decide por TOFU
 // (trust-on-first-use, el mismo criterio que known_hosts de SSH): la
-// primera vez que se habla con un host:puerto se acepta y se recuerda su
-// huella; si en una conexion futura el certificado cambiase sin avisar, se
-// rechaza y se avisa fuerte (ver checkAndRememberCertificate). Si el
+// primera vez que se habla con un host:puerto se le ensena la huella al
+// usuario y, si la acepta, se recuerda; si en una conexion futura el
+// certificado cambiase sin avisar, se vuelve a preguntar con un aviso fuerte
+// (ver certificateNeedsTrust). Nunca se envia nada antes de decidir. Si el
 // certificado viene de una CA reconocida (p.ej. Let's Encrypt), TOFU NO se
 // aplica -- ver el comentario de onEncrypted() en el .cpp para el porque.
 class NetworkManager : public QObject {
@@ -25,7 +27,15 @@ class NetworkManager : public QObject {
 
   void connectToServer(const QString& host, quint16 port);
   void disconnectFromServer();
+  // Corta en seco (sin despedida TLS), para una conexion que ya no responde.
+  void dropConnection() { socket_.abort(); }
+  // Bytes aceptados por sendFrame que aun no han salido.
+  qint64 bytesToWrite() const { return socket_.bytesToWrite() + socket_.encryptedBytesToWrite(); }
   void sendFrame(templar::proto::MsgType type, const templar::proto::Bytes& payload);
+
+  // El usuario acepto la huella de certificateNeedsTrust: se recuerda y se
+  // vuelve a conectar al mismo sitio.
+  void trustCertificateAndReconnect(const QString& host, quint16 port, const QString& fingerprint);
 
  signals:
   // Solo se emite tras completarse el handshake TLS Y pasar la comprobacion
@@ -35,6 +45,11 @@ class NetworkManager : public QObject {
   void connected();
   void disconnected();
   void connectionError(QString message);
+  // El servidor presento un certificado autofirmado que no conocemos
+  // (changed = false) o que no coincide con lo que recordamos (changed = true).
+  // La conexion ya esta cerrada: no se deja abierta mientras el usuario lee,
+  // el servidor la cortaria por no haber iniciado sesion.
+  void certificateNeedsTrust(QString host, quint16 port, QString fingerprint, bool changed);
   void frameReceived(templar::proto::MsgType type, templar::proto::Bytes payload);
 
  private slots:
@@ -44,13 +59,19 @@ class NetworkManager : public QObject {
   void onSocketError(QAbstractSocket::SocketError error);
 
  private:
-  bool checkAndRememberCertificate(const QString& host, quint16 port, const QSslCertificate& cert);
+  // Lo que se recuerda de cada host:puerto: la huella de su certificado
+  // autofirmado, o kCaMarker si se presento con uno de una CA reconocida.
+  static QString rememberedCertificate(const QString& host, quint16 port);
+  static void rememberCertificate(const QString& host, quint16 port, const QString& value);
   static QString knownHostsFilePath();
+  void enableKeepAlive();
+  void abortSilently();
 
   QSslSocket socket_;
   templar::proto::FrameParser parser_;
   QString pendingHost_;
   quint16 pendingPort_ = 0;
+  QTimer handshakeTimer_;
 };
 
 }  // namespace templar::client

@@ -840,11 +840,13 @@ void Router::onDisconnect(const std::shared_ptr<Session>& session) {
 
   if (!session->isLoggedIn()) return;
 
+  bool wentOffline = false;
   {
     std::lock_guard<std::mutex> lock(onlineMutex_);
     auto it = online_.find(session->username());
     if (it != online_.end() && it->second.lock() == session) {
       online_.erase(it);
+      wentOffline = true;
     }
 
     auto targets = presenceTargets_.find(session.get());
@@ -858,7 +860,9 @@ void Router::onDisconnect(const std::shared_ptr<Session>& session) {
       presenceTargets_.erase(targets);
     }
   }
-  notifyPresenceSubscribers(session->username(), false);
+  // Si el usuario ya volvio a entrar por otra conexion (reconexion tras un
+  // corte), la vieja muere mas tarde y no debe marcarlo como desconectado.
+  if (wentOffline) notifyPresenceSubscribers(session->username(), false);
 }
 
 }  // namespace templar::server

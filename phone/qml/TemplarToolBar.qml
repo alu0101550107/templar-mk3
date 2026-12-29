@@ -6,7 +6,7 @@ import QtQuick.Controls
 // TemplarButton.qml/TemplarTextField.qml), colores leidos de "theme".
 ToolBar {
     id: control
-    font.family: "JetBrains Mono"
+    font.family: theme.fontFamily
 
     background: Rectangle {
         color: theme.background

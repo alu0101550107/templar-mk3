@@ -23,12 +23,17 @@ Page {
     // absoluto) necesitan su propio sitio donde guardarse.
     property string biometricError: ""
 
+    function signIn() {
+        controller.login(hostField.text, userField.text, passField.text)
+    }
+
     // Navega en cuanto un login termina bien -- separado de "loggedIn" (que
     // tambien se pondria a true al restaurar sesion en un futuro arranque
     // automatico) para no disparar una navegacion no deseada en ese caso.
     Connections {
         target: controller
         function onLoginSucceeded() {
+            passField.clear()
             page.StackView.view.push("ChatListPage.qml")
         }
     }
@@ -42,7 +47,7 @@ Page {
         function onUnlockFinished(success, password, errorMessage) {
             if (success) {
                 page.biometricError = ""
-                controller.login(controller.rememberedUsername(), password)
+                controller.login(hostField.text, controller.rememberedUsername(), password)
             } else if (errorMessage !== "CANCELLED") {
                 page.biometricError = errorMessage
             }
@@ -76,7 +81,7 @@ Page {
 
         Label {
             text: "TEMPLAR"
-            font.family: "JetBrains Mono"
+            font.family: theme.fontFamily
             font.pixelSize: 34
             font.bold: true
             font.letterSpacing: 6
@@ -86,28 +91,20 @@ Page {
             Layout.bottomMargin: 12
         }
 
-        RowLayout {
+        TemplarTextField {
+            id: hostField
+            placeholderText: qsTr("Servidor (host:puerto)")
+            enabled: !controller.busy
+            inputMethodHints: Qt.ImhUrlCharactersOnly | Qt.ImhNoAutoUppercase
             Layout.fillWidth: true
-            spacing: 8
-
-            TemplarTextField {
-                id: hostField
-                placeholderText: qsTr("Servidor (host:puerto)")
-                text: "127.0.0.1:8080"
-                enabled: !controller.connected
-                Layout.fillWidth: true
-            }
-
-            TemplarButton {
-                text: qsTr("Conectar")
-                enabled: !controller.connected
-                onClicked: controller.connectToServer(hostField.text)
-            }
         }
 
         TemplarTextField {
             id: userField
             placeholderText: qsTr("Usuario")
+            enabled: !controller.busy
+            // Las mayusculas cuentan: que el teclado no ponga la primera solo.
+            inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
             Layout.fillWidth: true
         }
 
@@ -115,6 +112,8 @@ Page {
             id: passField
             placeholderText: qsTr("Contraseña")
             echoMode: TextInput.Password
+            enabled: !controller.busy
+            onAccepted: page.signIn()
             Layout.fillWidth: true
         }
 
@@ -124,24 +123,24 @@ Page {
 
             TemplarButton {
                 text: qsTr("Registrarse")
-                enabled: controller.connected
+                enabled: !controller.busy
                 Layout.fillWidth: true
-                onClicked: controller.registerAccount(userField.text, passField.text)
+                onClicked: controller.registerAccount(hostField.text, userField.text, passField.text)
             }
             TemplarButton {
                 text: qsTr("Iniciar sesion")
-                enabled: controller.connected
+                filled: true
+                enabled: !controller.busy
                 Layout.fillWidth: true
-                onClicked: controller.login(userField.text, passField.text)
+                onClicked: page.signIn()
             }
         }
 
-        // Oculto si no hay huella activada -- requiere estar conectado
-        // igual que "Iniciar sesion", mismo motivo.
+        // Oculto si no hay huella activada.
         TemplarButton {
             text: qsTr("Usar huella")
             visible: biometric.available && biometric.enabled
-            enabled: controller.connected
+            enabled: !controller.busy
             Layout.fillWidth: true
             onClicked: biometric.unlock()
         }
@@ -187,16 +186,14 @@ Page {
             Label {
                 text: controller.statusText
                 wrapMode: Text.WordWrap
-                font.pixelSize: 11
+                font.pixelSize: theme.smallSize
                 color: theme.foreground
                 Layout.fillWidth: true
             }
 
             TemplarButton {
-                text: "⚙"  // engranaje -- icono, sin texto "Ajustes"
-                font.pixelSize: 16
-                implicitWidth: 36
-                implicitHeight: 36
+                text: "≡"
+                font.pixelSize: 26
                 onClicked: settingsDialog.open()
             }
         }

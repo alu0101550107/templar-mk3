@@ -14,7 +14,7 @@ Dialog {
     id: dialog
     modal: true
     anchors.centerIn: parent
-    width: Math.min(parent ? parent.width - 40 : 360, 360)
+    width: Math.min(parent ? parent.width - 32 : 360, 420)
     // Fijo, referencia externa (Screen.height) en vez de basarlo en
     // implicitHeight -- CUALQUIER expresion que mire implicitHeight aqui
     // (incluso "Math.min(implicitHeight, ...)") crea un bucle si el
@@ -47,6 +47,7 @@ Dialog {
         draftOwnMessage = theme.ownMessage
         draftPeerMessage = theme.peerMessage
         draftSystemMessage = theme.systemMessage
+        textSizeSlider.value = theme.textSize
         batteryOptimizationIgnored = controller.isIgnoringBatteryOptimizations()
     }
 
@@ -70,6 +71,7 @@ Dialog {
         theme.ownMessage = draftOwnMessage
         theme.peerMessage = draftPeerMessage
         theme.systemMessage = draftSystemMessage
+        theme.textSize = textSizeSlider.value
         theme.save()
         language.setLanguage(languageCombo.currentValue)
     }
@@ -78,14 +80,13 @@ Dialog {
         color: theme.background
         border.color: theme.accent
         border.width: 1
-        radius: 4
     }
 
     header: Label {
         text: qsTr("Ajustes")
         color: theme.accent
         font.bold: true
-        font.family: "JetBrains Mono"
+        font.family: theme.fontFamily
         padding: 12
     }
 
@@ -115,20 +116,19 @@ Dialog {
         id: biometricPasswordDialog
         modal: true
         anchors.centerIn: parent
-        width: Math.min(parent ? parent.width - 40 : 300, 300)
+        width: Math.min(parent ? parent.width - 32 : 300, 420)
 
         background: Rectangle {
             color: theme.background
             border.color: theme.accent
             border.width: 1
-            radius: 4
         }
 
         header: Label {
             text: qsTr("Confirma tu contraseña")
             color: theme.accent
             font.bold: true
-            font.family: "JetBrains Mono"
+            font.family: theme.fontFamily
             wrapMode: Text.WordWrap
             padding: 12
         }
@@ -223,84 +223,97 @@ Dialog {
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Fondo:"); color: theme.foreground; Layout.fillWidth: true }
+                Label { text: qsTr("Fondo:"); color: theme.foreground; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Rectangle {
-                    width: 48; height: 24
+                    width: 64; height: 40
                     color: dialog.draftBackground
                     border.color: theme.accent
                     border.width: 1
-                    radius: 2
                     MouseArea { anchors.fill: parent; onClicked: dialog.pickColor("background", dialog.draftBackground) }
                 }
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Texto general:"); color: theme.foreground; Layout.fillWidth: true }
+                Label { text: qsTr("Texto general:"); color: theme.foreground; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Rectangle {
-                    width: 48; height: 24
+                    width: 64; height: 40
                     color: dialog.draftForeground
                     border.color: theme.accent
                     border.width: 1
-                    radius: 2
                     MouseArea { anchors.fill: parent; onClicked: dialog.pickColor("foreground", dialog.draftForeground) }
                 }
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Bordes / botones:"); color: theme.foreground; Layout.fillWidth: true }
+                Label { text: qsTr("Bordes / botones:"); color: theme.foreground; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Rectangle {
-                    width: 48; height: 24
+                    width: 64; height: 40
                     color: dialog.draftAccent
                     border.color: theme.accent
                     border.width: 1
-                    radius: 2
                     MouseArea { anchors.fill: parent; onClicked: dialog.pickColor("accent", dialog.draftAccent) }
                 }
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Tu nombre en el chat:"); color: theme.foreground; Layout.fillWidth: true }
+                Label { text: qsTr("Tus mensajes:"); color: theme.foreground; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Rectangle {
-                    width: 48; height: 24
+                    width: 64; height: 40
                     color: dialog.draftOwnMessage
                     border.color: theme.accent
                     border.width: 1
-                    radius: 2
                     MouseArea { anchors.fill: parent; onClicked: dialog.pickColor("ownMessage", dialog.draftOwnMessage) }
                 }
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Nombre del interlocutor:"); color: theme.foreground; Layout.fillWidth: true }
+                Label { text: qsTr("Mensajes de los demas:"); color: theme.foreground; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Rectangle {
-                    width: 48; height: 24
+                    width: 64; height: 40
                     color: dialog.draftPeerMessage
                     border.color: theme.accent
                     border.width: 1
-                    radius: 2
                     MouseArea { anchors.fill: parent; onClicked: dialog.pickColor("peerMessage", dialog.draftPeerMessage) }
                 }
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Mensajes de sistema:"); color: theme.foreground; Layout.fillWidth: true }
+                Label { text: qsTr("Mensajes de sistema:"); color: theme.foreground; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 Rectangle {
-                    width: 48; height: 24
+                    width: 64; height: 40
                     color: dialog.draftSystemMessage
                     border.color: theme.accent
                     border.width: 1
-                    radius: 2
                     MouseArea { anchors.fill: parent; onClicked: dialog.pickColor("systemMessage", dialog.draftSystemMessage) }
                 }
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: qsTr("Tamaño de letra: %1").arg(textSizeSlider.value)
+                    color: theme.foreground
+                    font.pixelSize: textSizeSlider.value
+                    Layout.preferredWidth: contentColumn.width * 0.55
+                    wrapMode: Text.WordWrap
+                }
+                TemplarSlider {
+                    id: textSizeSlider
+                    from: theme.minTextSize
+                    to: theme.maxTextSize
+                    stepSize: 1
+                    snapMode: Slider.SnapAlways
+                    Layout.fillWidth: true
+                }
+            }
+
             TemplarButton {
-                text: qsTr("Restaurar valores por defecto")
+                text: qsTr("Valores por defecto")
                 Layout.fillWidth: true
                 Layout.topMargin: 8
                 onClicked: {
@@ -310,6 +323,7 @@ Dialog {
                     dialog.draftOwnMessage = theme.defaultOwnMessage
                     dialog.draftPeerMessage = theme.defaultPeerMessage
                     dialog.draftSystemMessage = theme.defaultSystemMessage
+                    textSizeSlider.value = theme.defaultTextSize
                 }
             }
 
@@ -317,14 +331,17 @@ Dialog {
                 text: qsTr("Idioma")
                 color: theme.accent
                 font.bold: true
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
                 Layout.topMargin: 8
             }
 
             RowLayout {
                 Layout.fillWidth: true
-                Label { text: qsTr("Idioma de la interfaz:"); color: theme.foreground; Layout.fillWidth: true }
+                Label { text: qsTr("Idioma de la interfaz:"); color: theme.foreground; wrapMode: Text.WordWrap; Layout.fillWidth: true }
                 ComboBox {
                     id: languageCombo
+                    implicitHeight: 48
                     textRole: "name"
                     valueRole: "code"
                     model: [
@@ -337,8 +354,8 @@ Dialog {
 
             Label {
                 text: qsTr("El cambio de idioma se aplica al reiniciar la app.")
-                color: "#888888"
-                font.pixelSize: 11
+                color: theme.systemMessage
+                font.pixelSize: theme.smallSize
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true
             }
@@ -347,6 +364,8 @@ Dialog {
                 text: qsTr("Notificaciones en segundo plano")
                 color: theme.accent
                 font.bold: true
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
                 Layout.topMargin: 8
             }
 
@@ -382,6 +401,8 @@ Dialog {
                 text: qsTr("Version")
                 color: theme.accent
                 font.bold: true
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
                 Layout.topMargin: 8
             }
 

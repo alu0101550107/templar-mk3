@@ -1,9 +1,21 @@
 #include "ThemeController.hpp"
 
+#include <QSettings>
+
 namespace templar::phone {
 
 ThemeController::ThemeController(QObject* parent)
-    : QObject(parent), theme_(templar::client::Theme::load()), defaults_(templar::client::Theme::defaults()) {}
+    : QObject(parent), theme_(templar::client::Theme::load()), defaults_(templar::client::Theme::defaults()) {
+  textSize_ = qBound(minTextSize(),
+                     QSettings().value("theme/textSize", defaultTextSize()).toInt(), maxTextSize());
+}
+
+void ThemeController::setTextSize(int value) {
+  value = qBound(minTextSize(), value, maxTextSize());
+  if (textSize_ == value) return;
+  textSize_ = value;
+  emit textSizeChanged();
+}
 
 void ThemeController::setBackground(const QColor& value) {
   if (theme_.background == value) return;
@@ -41,6 +53,9 @@ void ThemeController::setSystemMessage(const QColor& value) {
   emit systemMessageChanged();
 }
 
-void ThemeController::save() { theme_.save(); }
+void ThemeController::save() {
+  theme_.save();
+  QSettings().setValue("theme/textSize", textSize_);
+}
 
 }  // namespace templar::phone

@@ -35,23 +35,6 @@ Page {
         id: createGroupDialog
     }
 
-    // "Desconectar" solo pide la desconexion real (controller.connected
-    // pasara a false cuando el socket se cierre de verdad); es esta
-    // reaccion la que navega de vuelta al login, no el boton directamente
-    // -- mismo patron que loginSucceeded en LoginPage.qml, y el mismo
-    // orden de causalidad que el cliente de escritorio (onNetDisconnected
-    // es quien cambia de pantalla, no onDisconnectClicked). Vive aqui y no
-    // en Main.qml porque de momento es la unica pagina con boton de
-    // desconectar; si ChatPage necesitara lo mismo mas adelante, se sube.
-    Connections {
-        target: controller
-        function onConnectedChanged() {
-            if (!controller.connected) {
-                page.StackView.view.pop(null)
-            }
-        }
-    }
-
     header: TemplarToolBar {
         RowLayout {
             anchors.fill: parent
@@ -60,8 +43,9 @@ Page {
             spacing: 4
 
             Label {
-                text: qsTr("Conectado como: %1").arg(controller.username)
-                font.family: "JetBrains Mono"
+                text: "TEMPLAR // " + controller.username
+                textFormat: Text.PlainText
+                font.bold: true
                 color: theme.accent
                 elide: Text.ElideRight
                 Layout.fillWidth: true
@@ -76,20 +60,15 @@ Page {
                 // client/resources/icons/NOTICE.md).
                 text: "⏻"
                 font.family: iconFont.name
-                font.pixelSize: 18
-                implicitWidth: 36
-                // La fuente de icono tiene metricas de linea distintas a
-                // la de "settingsButton" (que usa la fuente por defecto),
-                // por eso hace falta igualar el alto a mano -- mismo
-                // criterio que sendButton en ChatPage.qml.
-                implicitHeight: settingsButton.implicitHeight
+                font.pixelSize: 22
+                flat: true
                 onClicked: controller.disconnectFromServer()
             }
             TemplarButton {
                 id: settingsButton
-                text: "⚙"  // engranaje -- icono, sin texto "Ajustes"
-                font.pixelSize: 16
-                implicitWidth: 36
+                text: "≡"
+                font.pixelSize: 26
+                flat: true
                 onClicked: settingsDialog.open()
             }
         }
@@ -99,18 +78,8 @@ Page {
         anchors.fill: parent
         spacing: 0
 
-        // Mismo criterio que loginErrorLabel_ en el cliente de escritorio:
-        // oculto mientras no haya error (p.ej. un GroupErr al crear/invitar),
-        // texto en rojo cuando lo hay.
-        Label {
-            text: controller.errorText
-            visible: text.length > 0
-            wrapMode: Text.WordWrap
-            color: "#ff6b6b"
-            font.bold: true
-            horizontalAlignment: Text.AlignHCenter
+        TemplarStatus {
             Layout.fillWidth: true
-            Layout.margins: 8
         }
 
         // Mismo aviso que en LoginPage.qml -- se repite aqui por si el
@@ -143,7 +112,7 @@ Page {
 
             Label {
                 text: qsTr("Invitaciones pendientes")
-                font.family: "JetBrains Mono"
+                font.family: theme.fontFamily
                 font.bold: true
                 color: theme.accent
                 Layout.fillWidth: true
@@ -157,6 +126,7 @@ Page {
                     spacing: 8
 
                     Label {
+                        textFormat: Text.PlainText
                         text: qsTr("%1 (invitado por %2)").arg(modelData.groupName).arg(modelData.inviter)
                         color: theme.foreground
                         elide: Text.ElideRight
@@ -164,12 +134,10 @@ Page {
                     }
                     TemplarButton {
                         text: qsTr("Aceptar")
-                        font.pixelSize: 11
                         onClicked: controller.acceptGroupInvite(modelData.inviteId)
                     }
                     TemplarButton {
                         text: qsTr("Rechazar")
-                        font.pixelSize: 11
                         onClicked: controller.rejectGroupInvite(modelData.inviteId)
                     }
                 }
@@ -177,61 +145,96 @@ Page {
         }
 
         ListView {
+            id: list
             Layout.fillWidth: true
             Layout.fillHeight: true
+            clip: true
             model: controller.conversations
+
+            function timeLabel(seconds) {
+                if (seconds <= 0) return ""
+                var date = new Date(seconds * 1000)
+                var today = new Date()
+                return Qt.formatDateTime(date, date.toDateString() === today.toDateString()
+                                               ? "HH:mm" : "dd/MM/yy")
+            }
+
+            move: Transition { NumberAnimation { properties: "y"; duration: 150 } }
+            moveDisplaced: Transition { NumberAnimation { properties: "y"; duration: 150 } }
+
             delegate: TemplarItemDelegate {
-                id: delegateRoot
+                id: row
+                required property string key
+                required property string name
+                required property bool isGroup
+                required property bool online
+                required property int unread
+                required property string preview
+                required property double lastTime
+
+                readonly property bool isPeer: !isGroup && key !== "" && key !== controller.username
+                readonly property color ink: pressed ? theme.background : theme.foreground
+                readonly property color dim: pressed ? theme.background : theme.systemMessage
+
                 width: ListView.view.width
-                onClicked: page.StackView.view.push("ChatPage.qml", { peerName: name, peerKey: key, isGroup: isGroup })
+                implicitHeight: Math.max(68, contentItem.implicitHeight + 24)
+                leftPadding: 12
+                rightPadding: 12
+                onClicked: page.StackView.view.push("ChatPage.qml",
+                                                    { peerName: name, peerKey: key, isGroup: isGroup })
 
-                // El nombre va centrado en el ANCHO TOTAL de la fila, no
-                // solo en el hueco que deja el punto de presencia -- por
-                // eso hay un "hueco" vacio identico a la derecha, del mismo
-                // ancho que el de la izquierda (este SIEMPRE reserva su
-                // espacio, tenga o no punto dentro, para que un grupo y un
-                // chat 1-a-1 centren el texto exactamente en el mismo
-                // sitio). RowLayout en vez de Item+anchors.fill: un Item
-                // simple no tiene tamano implicito propio y Control no se
-                // lo asigna solo por ser contentItem, asi que el Label
-                // colapsaba a 0x0 (el punto se veia porque tiene ancho/alto
-                // fijos propios). Con RowLayout el tamano lo gestiona el
-                // layout de verdad -- y al darle Layout.preferredWidth a
-                // los huecos, tambien lo hereda el Item que envuelve al
-                // punto.
                 contentItem: RowLayout {
-                    spacing: 0
+                    spacing: 12
 
-                    Item {
-                        Layout.preferredWidth: 30
-                        Layout.fillHeight: true
-
-                        Rectangle {
-                            width: 10
-                            height: 10
-                            radius: 5
-                            visible: !isGroup
-                            anchors.left: parent.left
-                            anchors.leftMargin: 12
-                            anchors.verticalCenter: parent.verticalCenter
-                            color: online ? "#2ecc71" : "#777777"
-                        }
-                    }
-
+                    // Presencia para personas; un signo para lo demas.
                     Label {
-                        // Mismo formato "Nombre (N)" + negrita que
-                        // updateSidebarUnreadStyle en el escritorio.
-                        text: unread > 0 ? name + " (" + unread + ")" : name
-                        font.bold: unread > 0
-                        color: delegateRoot.pressed ? theme.background : theme.foreground
-                        font.family: "JetBrains Mono"
+                        text: row.isPeer ? (row.online ? "●" : "○")
+                            : row.isGroup ? "#" : row.key === "" ? "*" : "~"
+                        color: row.pressed ? theme.background
+                             : row.isPeer && row.online ? "#2ecc71" : theme.systemMessage
                         horizontalAlignment: Text.AlignHCenter
-                        Layout.fillWidth: true
-                        elide: Text.ElideRight
+                        Layout.preferredWidth: 16
                     }
 
-                    Item {
-                        Layout.preferredWidth: 30
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 4
+
+                        RowLayout {
+                            spacing: 8
+                            Label {
+                                text: row.name
+                                textFormat: Text.PlainText
+                                font.bold: row.unread > 0
+                                color: row.ink
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                text: list.timeLabel(row.lastTime)
+                                font.pixelSize: theme.smallSize
+                                color: row.unread > 0 && !row.pressed ? theme.accent : row.dim
+                            }
+                        }
+                        RowLayout {
+                            spacing: 8
+                            visible: row.preview.length > 0 || row.unread > 0
+                            Label {
+                                text: row.preview
+                                textFormat: Text.PlainText
+                                font.pixelSize: theme.smallSize
+                                color: row.dim
+                                elide: Text.ElideRight
+                                Layout.fillWidth: true
+                            }
+                            Label {
+                                visible: row.unread > 0
+                                text: "[" + row.unread + "]"
+                                font.pixelSize: theme.smallSize
+                                font.bold: true
+                                color: row.pressed ? theme.background : theme.accent
+                            }
+                        }
                     }
                 }
             }
@@ -254,14 +257,16 @@ Page {
             spacing: 4
 
             RowLayout {
-                Layout.alignment: Qt.AlignHCenter
-                spacing: 12
+                Layout.fillWidth: true
+                spacing: 8
 
                 TemplarButton {
+                    Layout.fillWidth: true
                     text: qsTr("Nuevo chat")
                     onClicked: newChatDialog.open()
                 }
                 TemplarButton {
+                    Layout.fillWidth: true
                     text: qsTr("Nuevo grupo")
                     onClicked: createGroupDialog.open()
                 }
@@ -269,8 +274,8 @@ Page {
 
             Label {
                 text: qsTr("Conectado a %1").arg(controller.serverAddress)
-                visible: controller.connected
-                font.pixelSize: 11
+                visible: controller.online
+                font.pixelSize: theme.smallSize
                 color: theme.foreground
                 Layout.alignment: Qt.AlignHCenter
             }

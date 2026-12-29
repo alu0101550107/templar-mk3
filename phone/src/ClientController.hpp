@@ -28,6 +28,7 @@
 #include "LocalStore.hpp"
 #include "MessagePayload.hpp"
 #include "NetworkManager.hpp"
+#include "OutboundQueue.hpp"
 #include "templar/Protocol.hpp"
 #include "templar/crypto/FileCrypto.hpp"
 
@@ -47,6 +48,11 @@ namespace templar::phone {
 class ClientController : public QObject {
   Q_OBJECT
   Q_PROPERTY(bool connected READ isConnected NOTIFY connectedChanged)
+  // loggedIn: hay una sesion abierta en la app; sobrevive a los cortes de red.
+  // online: ademas, el servidor nos tiene dentro ahora mismo.
+  Q_PROPERTY(bool online READ isOnline NOTIFY onlineChanged)
+  // Conectando, registrando o iniciando sesion.
+  Q_PROPERTY(bool busy READ isBusy NOTIFY busyChanged)
   Q_PROPERTY(bool loggedIn READ isLoggedIn NOTIFY loggedInChanged)
   Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
   Q_PROPERTY(QString errorText READ errorText NOTIFY errorTextChanged)
@@ -94,6 +100,8 @@ class ClientController : public QObject {
 
   bool isConnected() const { return connected_; }
   bool isLoggedIn() const { return loggedIn_; }
+  bool isOnline() const { return online_; }
+  bool isBusy() const { return busy_; }
   QString statusText() const { return statusText_; }
   QString errorText() const { return errorText_; }
   QString username() const { return QString::fromStdString(myUsername_); }
@@ -107,14 +115,24 @@ class ClientController : public QObject {
   QString pendingReplySender() const { return pendingReplyToSender_; }
   QString pendingReplyText() const { return pendingReplyToText_; }
 
-  // hostAndPort acepta "host:puerto" (el campo unico que usa LoginPage.qml,
-  // a diferencia de los dos campos separados del escritorio) -- si no trae
-  // puerto valido, usa 8080 (el mismo por defecto que templar_server). El
-  // parseo vive aqui, no en QML, a proposito: la vista no debe tener logica.
-  Q_INVOKABLE void connectToServer(const QString& hostAndPort);
+  // Cierra la sesion a proposito: olvida la contraseña y no reconecta.
   Q_INVOKABLE void disconnectFromServer();
-  Q_INVOKABLE void registerAccount(const QString& username, const QString& password);
-  Q_INVOKABLE void login(const QString& username, const QString& password);
+  // Las dos conectan primero y siguen solas; tras registrarse se inicia sesion.
+  Q_INVOKABLE void registerAccount(const QString& hostAndPort, const QString& username,
+                                   const QString& password);
+  Q_INVOKABLE void login(const QString& hostAndPort, const QString& username,
+                         const QString& password);
+
+  // Respuesta del usuario a certificatePrompt.
+  Q_INVOKABLE void acceptCertificate();
+  Q_INVOKABLE void rejectCertificate();
+
+  Q_INVOKABLE void retryConnection() { checkConnectionNow(); }
+  Q_INVOKABLE void copyText(const QString& text);
+  Q_INVOKABLE void clearError() { setErrorText(QString()); }
+
+  // Deja la app en segundo plano sin cerrarla (boton atras en la lista).
+  Q_INVOKABLE void moveToBackground();
 
   // Ultimo servidor/usuario usados, recordados via QSettings para que
   // LoginPage.qml los precargue al abrir la app -- la contrasena NUNCA se
@@ -157,7 +175,8 @@ class ClientController : public QObject {
   // que quedan -- ver GroupMemberLeft) -- mismo criterio que
   // MainWindow::onLeaveGroupClicked en el escritorio. Se refleja ya en la
   // UI sin esperar confirmacion del servidor, igual que alli.
-  Q_INVOKABLE void leaveGroup(const QString& groupKey);
+  // Devuelve false si no hay conexion.
+  Q_INVOKABLE bool leaveGroup(const QString& groupKey);
 
   // Lecturas puntuales para que QML decida que mostrar (botones +/- de
   // ChatPage.qml, lista de candidatos de KickMemberDialog.qml) sin tener
@@ -193,7 +212,9 @@ class ClientController : public QObject {
   // su prekey bundle al servidor y completa el envio (X3DH/encryptFirst)
   // en cuanto llega (ver el caso PrekeyBundle en onFrameReceived). No
   // sirve para grupos -- ver sendGroupMessage.
-  Q_INVOKABLE void sendMessage(const QString& peerKey, const QString& text);
+  // Devuelve false si no se pudo aceptar (p.ej. sin conexion): el texto debe
+  // seguir en el campo.
+  Q_INVOKABLE bool sendMessage(const QString& peerKey, const QString& text);
 
   // Deslizar un mensaje (ver ChatPage.qml) llama a esto -- el siguiente
   // sendMessage/sendGroupMessage se manda como respuesta a `text` (una
@@ -209,8 +230,8 @@ class ClientController : public QObject {
   // puramente 1-a-1 (ver el comentario de SendGroupMsg en Protocol.hpp): se
   // manda un envio independiente por cada miembro, cada uno cifrado con la
   // sesion de Double Ratchet que ya exista (o se bootstree) con esa
-  // persona. Ver activeGroupFanout_/continueGroupFanout.
-  Q_INVOKABLE void sendGroupMessage(const QString& groupKey, const QString& text);
+  // persona. Ver OutboundQueue. Devuelve lo mismo que sendMessage.
+  Q_INVOKABLE bool sendGroupMessage(const QString& groupKey, const QString& text);
 
   // Manda un archivo a un chat 1-a-1 o a un grupo -- equivalente movil de
   // MainWindow::startOutgoingFileTransfer. El archivo se cifra UNA vez con
@@ -278,6 +299,14 @@ class ClientController : public QObject {
   // bien, para que QML pueda navegar a ChatListPage sin tener que vigilar
   // `loggedIn` a mano con un Connections/onLoggedInChanged.
   void loginSucceeded();
+  void onlineChanged();
+  void busyChanged();
+  // El servidor presenta un certificado autofirmado sin confirmar (changed =
+  // distinto del recordado). No se conecta hasta acceptCertificate().
+  void certificatePrompt(const QString& server, const QString& fingerprint, bool changed);
+  // Hay que mostrar este chat (lo acaba de crear el usuario).
+  void openConversationRequested(const QString& key, const QString& name, bool isGroup);
+  void removedFromGroup(const QString& groupKey);
 
   // Admin y/o miembros de `groupKey` acaban de cambiar (alguien se unio,
   // fue expulsado, salio, o el admin se reasigno). ChatPage.qml escucha
@@ -294,6 +323,8 @@ class ClientController : public QObject {
   void onNetConnected();
   void onNetDisconnected();
   void onNetError(const QString& message);
+  void onCertificateNeedsTrust(const QString& host, quint16 port, const QString& fingerprint,
+                               bool changed);
   void onFrameReceived(templar::proto::MsgType type, templar::proto::Bytes payload);
   // Conectado a fileSendTimer_->timeout() -- lee y manda un fragmento de
   // outgoingTransfer_ cada vez, equivalente movil de
@@ -302,15 +333,31 @@ class ClientController : public QObject {
 
  private:
   // Clave de la conversacion "Sistema" -- equivalente movil de
-  // MainWindow::kSystemKey en el escritorio. A diferencia del escritorio
-  // (donde se registra una unica vez en el constructor y nunca se borra),
-  // aqui hay que volver a registrarla tras cada onNetDisconnected() porque
-  // ClientController limpia conversations_ entero en cada desconexion
-  // (ver el comentario ahi).
+  // MainWindow::kSystemKey en el escritorio. Hay que volver a registrarla
+  // tras cada endSession(), que vacia conversations_.
   static constexpr const char* kSystemKey = "";
 
   void setConnected(bool value);
   void setLoggedIn(bool value);
+  void setOnline(bool value);
+  void setBusy(bool value);
+  // false (y aviso en pantalla) si ahora mismo no hay conexion.
+  bool requireOnline();
+
+  // --- Conexion y sesion -- ver el bloque "Reconexion" del .cpp ---
+  enum class AuthAction { None, Register, Login };
+  void connectToServer(const QString& hostAndPort);
+  void startAuth(AuthAction action, const QString& hostAndPort, const QString& username,
+                 const QString& password);
+  void sendPendingAuth();
+  void cancelPendingAuth();
+  void beginReconnect();
+  void reconnectNow();
+  // Reintenta ya, o comprueba que la conexion que parece viva lo este.
+  void checkConnectionNow();
+  void onAppForeground();
+  void resumeSession();
+  void endSession();
   void setStatusText(const QString& text);
   void setErrorText(const QString& text);
   void setUsername(const std::string& value);
@@ -351,6 +398,11 @@ class ClientController : public QObject {
   // (conectar/desconectar/login/registro/errores), no para cada
   // setStatusText/setErrorText que ya existe en el codigo.
   void logSystem(const QString& text);
+  // Igual, para cortes y reconexiones: no se guarda en el historial.
+  void logConnection(const QString& text);
+  void showLine(const std::string& key, const ChatLine& line);
+  // Ultimo mensaje y hora en la lista de chats.
+  void refreshPreview(const std::string& key);
 
   // Codifica el texto tecleado como Text o TextReply segun haya o no una
   // respuesta pendiente -- equivalente movil de
@@ -365,25 +417,8 @@ class ClientController : public QObject {
   // MainWindow::startSelfFileAttach.
   void startSelfFileAttach(const QUrl& fileUrl);
 
-  // Termina de armar y manda el SendMsg de un mensaje ya cifrado con una
-  // sesion YA establecida (isFirst=0) -- equivalente movil de
-  // MainWindow::sendEncryptedToServer.
-  void sendEncryptedToServer(const std::string& peer, const templar::proto::Bytes& ciphertext);
-
-  // Mismo par que sendEncryptedToServer/continueGroupFanout de arriba, pero
-  // para un unico envio del fan-out de un grupo (SendGroupMsg en vez de
-  // SendMsg, con el groupId por delante) -- equivalente movil de
-  // MainWindow::sendGroupCiphertextToServer.
-  void sendGroupCiphertextToServer(const std::string& groupId, const std::string& recipient,
-                                   const templar::proto::Bytes& ciphertext);
-
-  // Procesa la cola de miembros pendientes de activeGroupFanout_ hasta
-  // vaciarla o hasta topar con un miembro sin sesion todavia (en cuyo caso
-  // pide su prekey bundle y se PARA: el protocolo solo permite una
-  // peticion FetchPrekeyBundle en vuelo a la vez, se reanuda desde el caso
-  // PrekeyBundle/PrekeyBundleErr de onFrameReceived) -- equivalente movil
-  // de MainWindow::continueGroupFanout.
-  void continueGroupFanout();
+  // Encola una copia de `payload` para cada miembro del grupo salvo yo.
+  void fanOutToGroup(const QString& groupKey, const templar::proto::Bytes& payload);
 
   // Guarda el estado del ratchet con `peer` en LocalStore tras cifrar o
   // descifrar -- equivalente movil de MainWindow::trySaveSession. Nunca
@@ -428,7 +463,7 @@ class ClientController : public QObject {
   void setFileTransferProgress(double value);
 
   // --- Notificaciones nativas de Android -- equivalente movil de
-  // trayIcon_/shouldNotify() en el escritorio. No hay QSystemTrayIcon en
+  // trayIcon_ en el escritorio. No hay QSystemTrayIcon en
   // Android, asi que esto llama via JNI a NotificationHelper.java (ver
   // phone/android/src/com/templar/phone/NotificationHelper.java); en
   // cualquier otra plataforma showSystemNotification() no hace nada. ---
@@ -437,13 +472,9 @@ class ClientController : public QObject {
   // (obligatorio desde Android 13) -- se llama una vez, al arrancar.
   void setupAndroidNotifications();
 
-  // A diferencia de MainWindow::shouldNotify() en el escritorio (que solo
-  // mira si la ventana tiene el foco, nunca que conversacion esta activa):
-  // en movil, con una sola conversacion en pantalla a la vez, avisar de un
-  // mensaje que ya se esta viendo en directo es mas molesto que util. Se
-  // notifica salvo que la app este en primer plano Y `conversationKey`
-  // (el remitente, o el groupId) sea justo la conversacion abierta ahora.
-  bool shouldNotify(const QString& conversationKey) const;
+  bool isInForeground() const;
+  // El chat esta abierto Y la app delante: ni se avisa ni cuenta como no leido.
+  bool isBeingRead(const QString& conversationKey) const;
 
   // Contenido siempre generico a proposito (title = quien manda, text =
   // "Nuevo mensaje"/"Enviando un archivo", NUNCA el texto real) -- mismo
@@ -483,6 +514,8 @@ class ClientController : public QObject {
   // Firma JNI exacta que espera CameraHelper.java para su metodo
   // "native static void nativeOnPhotoCaptured(String, boolean)".
   static void onPhotoCapturedJni(JNIEnv* env, jclass clazz, jstring path, jboolean success);
+  // AppStateTracker.nativeOnForeground(): la app vuelve a estar delante.
+  static void onForegroundJni(JNIEnv* env, jclass clazz);
 
   // Pide a MediaStoreHelper.java (openImageOutputFd/openDownloadOutputFd)
   // un descriptor de fichero nativo hacia una entrada nueva de MediaStore
@@ -525,6 +558,10 @@ class ClientController : public QObject {
   templar::client::NetworkManager net_;
   templar::client::CryptoEngine crypto_;
   templar::client::LocalStore localStore_;
+  // Todo lo que se cifra y se envia pasa por aqui, en orden. Usa net_ y crypto_.
+  templar::client::OutboundQueue outbox_{net_, crypto_};
+  // Cuenta a la que pertenecen la identidad y las sesiones de crypto_.
+  std::string cryptoOwner_;
   ConversationListModel conversations_;
   ChatHistoryModel history_;
 
@@ -541,43 +578,11 @@ class ClientController : public QObject {
   // comentario de rememberGroupKey en LocalStore.hpp.
   std::unordered_set<std::string> knownGroupKeys_;
 
-  // Peer y payload YA CODIFICADO (ver MessagePayload::encode*) de un envio
-  // esperando el prekey bundle del servidor (ver
-  // sendMessage/sendGroupMessage/sendBlobPointerAndFinish/PrekeyBundle) --
-  // equivalente movil de PendingOutbound{peer, groupId, payload,
-  // ownLineText} en MainWindow.hpp. pendingOutboundGroupId_ vacio
-  // significa "es un envio 1-a-1 normal"; no vacio significa "este
-  // miembro es un paso del fan-out de ese grupo".
-  std::optional<std::string> pendingOutboundPeer_;
-  templar::proto::Bytes pendingOutboundPayload_;
-  std::string pendingOutboundGroupId_;
-  // Que mostrar en el historial PROPIO cuando este envio 1-a-1 complete
-  // (solo se usa si pendingOutboundGroupId_ esta vacio -- en un fan-out de
-  // grupo la linea propia ya se registro una vez al arrancar el fan-out).
-  QString pendingOutboundOwnLineText_;
-  // Igual que pendingOutboundOwnLineText_: solo se usan si
-  // pendingOutboundGroupId_ esta vacio, para que la linea propia que se
-  // registra al completar el bootstrap tambien lleve la cita si el
-  // mensaje original era una respuesta.
-  QString pendingOutboundReplyToSender_;
-  QString pendingOutboundReplyToText_;
-
   // --- Responder a un mensaje --- equivalente movil de hasPendingReply_/
   // pendingReplyToSender_/pendingReplyToText_ en MainWindow.hpp.
   bool hasPendingReply_ = false;
   QString pendingReplyToSender_;
   QString pendingReplyToText_;
-
-  // Fan-out en curso de un mensaje de grupo (uno o ninguno a la vez, igual
-  // que en el escritorio) -- equivalente movil de GroupFanout/
-  // activeGroupFanout_ en MainWindow.hpp.
-  struct GroupFanout {
-    std::string groupId;
-    // Payload ya codificado -- mismo criterio que pendingOutboundPayload_.
-    templar::proto::Bytes payload;
-    std::vector<std::string> remainingMembers;
-  };
-  std::optional<GroupFanout> activeGroupFanout_;
 
   // Invitados marcados al llamar a createGroup(): se guardan aqui hasta
   // que llega GroupCreated con el id real del grupo ya creado, momento en
@@ -664,9 +669,24 @@ class ClientController : public QObject {
   // patron que pendingLoginPassword_ en MainWindow del escritorio).
   std::string pendingUsername_;
   std::string pendingPassword_;
+  AuthAction pendingAction_ = AuthAction::None;
+  // La contrasena se conserva en memoria (nunca en disco) mientras dure la
+  // sesion: el protocolo no tiene otra forma de volver a entrar tras un corte.
+  std::string sessionPassword_;
+  QString host_;
+  quint16 port_ = 0;
+  QTimer reconnectTimer_;
+  int reconnectAttempt_ = 0;
+  QTimer probeTimer_;
+
+  QString promptHost_;
+  quint16 promptPort_ = 0;
+  QString promptFingerprint_;
 
   bool connected_ = false;
   bool loggedIn_ = false;
+  bool online_ = false;
+  bool busy_ = false;
   QString statusText_ = QStringLiteral("Desconectado");
   QString errorText_;
   QString serverAddress_;

@@ -66,10 +66,11 @@ void connectRegisterLogin(MainWindow& w, const QString& port, const QString& use
 
   find<QLineEdit>(&w, "usernameEdit")->setText(user);
   find<QLineEdit>(&w, "passwordEdit")->setText(pass);
-  find<QPushButton>(&w, "registerButton")->click();
+  clickWhenEnabled(&w, "registerButton");
   QTest::qWait(400);
 
-  find<QPushButton>(&w, "loginButton")->click();
+  clickWhenEnabled(&w, "loginButton");
+  (void)waitForChatPage(&w);
   QTest::qWait(400);
 }
 
