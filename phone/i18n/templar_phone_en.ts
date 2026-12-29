@@ -75,42 +75,58 @@
         <translation>Conversations</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="90"/>
+        <location filename="../qml/ChatListPage.qml" line="35"/>
+        <location filename="../qml/ChatListPage.qml" line="39"/>
+        <source>Cerrar sesion</source>
+        <translation>Log out</translation>
+    </message>
+    <message>
+        <location filename="../qml/ChatListPage.qml" line="37"/>
+        <source>Dejaras de recibir avisos en este movil hasta que vuelvas a entrar. Para salir sin perderlos, basta con cerrar la app.</source>
+        <translation>You will stop getting alerts on this phone until you log in again. To leave without losing them, just close the app.</translation>
+    </message>
+    <message>
+        <location filename="../qml/ChatListPage.qml" line="38"/>
+        <source>Tendras que volver a escribir tu contraseña para entrar.</source>
+        <translation>You will have to type your password again to log in.</translation>
+    </message>
+    <message>
+        <location filename="../qml/ChatListPage.qml" line="102"/>
         <source>Hay una version nueva disponible (%1). &lt;a href=&apos;%2&apos;&gt;Descargar&lt;/a&gt;</source>
         <translation>A new version is available (%1). &lt;a href=&apos;%2&apos;&gt;Download&lt;/a&gt;</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="114"/>
+        <location filename="../qml/ChatListPage.qml" line="126"/>
         <source>Invitaciones pendientes</source>
         <translation>Pending invitations</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="130"/>
+        <location filename="../qml/ChatListPage.qml" line="142"/>
         <source>%1 (invitado por %2)</source>
         <translation>%1 (invited by %2)</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="136"/>
+        <location filename="../qml/ChatListPage.qml" line="148"/>
         <source>Aceptar</source>
         <translation>Accept</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="140"/>
+        <location filename="../qml/ChatListPage.qml" line="152"/>
         <source>Rechazar</source>
         <translation>Reject</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="268"/>
+        <location filename="../qml/ChatListPage.qml" line="280"/>
         <source>Nuevo chat</source>
         <translation>New chat</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="273"/>
+        <location filename="../qml/ChatListPage.qml" line="285"/>
         <source>Nuevo grupo</source>
         <translation>New group</translation>
     </message>
     <message>
-        <location filename="../qml/ChatListPage.qml" line="279"/>
+        <location filename="../qml/ChatListPage.qml" line="291"/>
         <source>Conectado a %1</source>
         <translation>Connected to %1</translation>
     </message>
@@ -411,47 +427,52 @@
 <context>
     <name>LoginPage</name>
     <message>
-        <location filename="../qml/LoginPage.qml" line="40"/>
+        <location filename="../qml/LoginPage.qml" line="49"/>
         <source>La huella es correcta, pero el servidor no acepta la contraseña guardada para &apos;%1&apos;. Entra escribiendola y vuelve a activar la huella en Ajustes.</source>
         <translation>Your fingerprint is correct, but the server does not accept the password saved for &apos;%1&apos;. Type it to log in and turn the fingerprint on again in Settings.</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="61"/>
+        <location filename="../qml/LoginPage.qml" line="70"/>
         <source>Han cambiado las huellas del telefono. Entra con tu contraseña y vuelve a activar la huella en Ajustes.</source>
         <translation>The phone&apos;s fingerprints have changed. Log in with your password and turn the fingerprint on again in Settings.</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="110"/>
+        <location filename="../qml/LoginPage.qml" line="120"/>
         <source>Servidor (host:puerto)</source>
         <translation>Server (host:port)</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="118"/>
+        <location filename="../qml/LoginPage.qml" line="128"/>
         <source>Usuario</source>
         <translation>Username</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="127"/>
+        <location filename="../qml/LoginPage.qml" line="137"/>
         <source>Contraseña</source>
         <translation>Password</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="139"/>
+        <location filename="../qml/LoginPage.qml" line="149"/>
         <source>Registrarse</source>
         <translation>Register</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="145"/>
+        <location filename="../qml/LoginPage.qml" line="155"/>
         <source>Iniciar sesion</source>
         <translation>Log in</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="155"/>
+        <location filename="../qml/LoginPage.qml" line="165"/>
         <source>Entrar con huella como %1</source>
         <translation>Log in with fingerprint as %1</translation>
     </message>
     <message>
-        <location filename="../qml/LoginPage.qml" line="180"/>
+        <location filename="../qml/LoginPage.qml" line="186"/>
+        <source>Avisos apagados: no te enteraras de mensajes nuevos hasta que inicies sesion.</source>
+        <translation>Alerts are off: you will not hear about new messages until you log in.</translation>
+    </message>
+    <message>
+        <location filename="../qml/LoginPage.qml" line="200"/>
         <source>Hay una version nueva disponible (%1). &lt;a href=&apos;%2&apos;&gt;Descargar&lt;/a&gt;</source>
         <translation>A new version is available (%1). &lt;a href=&apos;%2&apos;&gt;Download&lt;/a&gt;</translation>
     </message>
@@ -781,13 +802,13 @@
 <context>
     <name>templar::phone::ClientController</name>
     <message>
-        <location filename="../src/ClientController.cpp" line="1978"/>
+        <location filename="../src/ClientController.cpp" line="1987"/>
         <source>El usuario &apos;%1&apos; no existe.</source>
         <translation>User &apos;%1&apos; does not exist.</translation>
     </message>
     <message>
         <location filename="../src/ClientController.cpp" line="141"/>
-        <location filename="../src/ClientController.cpp" line="1875"/>
+        <location filename="../src/ClientController.cpp" line="1884"/>
         <source>Sistema</source>
         <translation>System</translation>
     </message>
@@ -798,40 +819,40 @@
     </message>
     <message>
         <location filename="../src/ClientController.cpp" line="429"/>
-        <location filename="../src/ClientController.cpp" line="1105"/>
-        <location filename="../src/ClientController.cpp" line="1464"/>
+        <location filename="../src/ClientController.cpp" line="1114"/>
+        <location filename="../src/ClientController.cpp" line="1473"/>
         <source>Ya hay una transferencia de archivo en curso, espera a que termine.</source>
         <translation>There is already a file transfer in progress, wait for it to finish.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="693"/>
-        <location filename="../src/ClientController.cpp" line="799"/>
+        <location filename="../src/ClientController.cpp" line="702"/>
+        <location filename="../src/ClientController.cpp" line="808"/>
         <source>Sin conexion con el servidor. Se esta reintentando.</source>
         <translation>No connection to the server. Retrying.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="755"/>
-        <location filename="../src/ClientController.cpp" line="1710"/>
+        <location filename="../src/ClientController.cpp" line="764"/>
+        <location filename="../src/ClientController.cpp" line="1719"/>
         <source>Conectando...</source>
         <translation>Connecting...</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="977"/>
+        <location filename="../src/ClientController.cpp" line="986"/>
         <source>tu: %1</source>
         <translation>you: %1</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1116"/>
+        <location filename="../src/ClientController.cpp" line="1125"/>
         <source>No se pudo abrir el archivo seleccionado para leerlo.</source>
         <translation>Could not open the selected file to read it.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1121"/>
+        <location filename="../src/ClientController.cpp" line="1130"/>
         <source>El archivo supera el limite de %1 MB de esta version.</source>
         <translation>The file exceeds the %1 MB limit of this version.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1097"/>
+        <location filename="../src/ClientController.cpp" line="1106"/>
         <source>archivo_enviado</source>
         <translation>file_sent</translation>
     </message>
@@ -881,123 +902,123 @@
         <translation>Message NOT sent: it is too long.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1141"/>
+        <location filename="../src/ClientController.cpp" line="1150"/>
         <source>Subiendo: %1</source>
         <translation>Uploading: %1</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1151"/>
+        <location filename="../src/ClientController.cpp" line="1160"/>
         <source>No se pudo leer el archivo seleccionado.</source>
         <translation>Could not read the selected file.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1164"/>
+        <location filename="../src/ClientController.cpp" line="1173"/>
         <source>archivo</source>
         <translation>file</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1168"/>
+        <location filename="../src/ClientController.cpp" line="1177"/>
         <source>No se pudo guardar una copia local del archivo.</source>
         <translation>Could not save a local copy of the file.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1200"/>
-        <location filename="../src/ClientController.cpp" line="1451"/>
+        <location filename="../src/ClientController.cpp" line="1209"/>
+        <location filename="../src/ClientController.cpp" line="1460"/>
         <source>No se pudo abrir el archivo: </source>
         <translation>Could not open the file: </translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1310"/>
+        <location filename="../src/ClientController.cpp" line="1319"/>
         <source>Archivo enviado: %1</source>
         <translation>File sent: %1</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1315"/>
+        <location filename="../src/ClientController.cpp" line="1324"/>
         <source>Se rechaza un puntero de archivo invalido de %1.</source>
         <translation>Rejecting an invalid file pointer from %1.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1339"/>
+        <location filename="../src/ClientController.cpp" line="1348"/>
         <source>Descargar</source>
         <translation>Download</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1480"/>
+        <location filename="../src/ClientController.cpp" line="1489"/>
         <source>archivo_recibido</source>
         <translation>file_received</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1509"/>
+        <location filename="../src/ClientController.cpp" line="1518"/>
         <source>No se pudo crear el archivo de destino para la descarga.</source>
         <translation>Could not create the destination file for the download.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1527"/>
+        <location filename="../src/ClientController.cpp" line="1536"/>
         <source>Descargando: %1</source>
         <translation>Downloading: %1</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1551"/>
+        <location filename="../src/ClientController.cpp" line="1560"/>
         <source>[ALERTA] Fallo descifrando &apos;%1&apos;: %2</source>
         <translation>[WARNING] Failed decrypting &apos;%1&apos;: %2</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1582"/>
+        <location filename="../src/ClientController.cpp" line="1591"/>
         <source>Galeria</source>
         <translation>Gallery</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1582"/>
+        <location filename="../src/ClientController.cpp" line="1591"/>
         <source>Descargas</source>
         <translation>Downloads</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1597"/>
+        <location filename="../src/ClientController.cpp" line="1606"/>
         <source>Archivo &apos;%1&apos; recibido y verificado -&gt; %2</source>
         <translation>File &apos;%1&apos; received and verified -&gt; %2</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1600"/>
+        <location filename="../src/ClientController.cpp" line="1609"/>
         <source>[ALERTA] El archivo &apos;%1&apos; llego incompleto (se corto en transito) -- no te fies del contenido.</source>
         <translation>[WARNING] The file &apos;%1&apos; arrived incomplete (cut off in transit) -- do not trust its contents.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1624"/>
+        <location filename="../src/ClientController.cpp" line="1633"/>
         <source>[ALERTA] No se pudo descargar &apos;%1&apos;: %2</source>
         <translation>[WARNING] Could not download &apos;%1&apos;: %2</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1630"/>
+        <location filename="../src/ClientController.cpp" line="1639"/>
         <source>Se corto la conexion durante la transferencia. Vuelve a intentarlo.</source>
         <translation>The connection dropped during the transfer. Try again.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1651"/>
+        <location filename="../src/ClientController.cpp" line="1660"/>
         <source>El usuario no puede estar vacio y la contrasena necesita al menos 8 caracteres.</source>
         <translation>The username cannot be empty and the password needs at least 8 characters.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1667"/>
+        <location filename="../src/ClientController.cpp" line="1676"/>
         <source>Escribe la direccion del servidor.</source>
         <translation>Enter the server address.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1701"/>
+        <location filename="../src/ClientController.cpp" line="1710"/>
         <source>Certificado sin confirmar.</source>
         <translation>Certificate not confirmed.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1727"/>
-        <location filename="../src/ClientController.cpp" line="1728"/>
+        <location filename="../src/ClientController.cpp" line="1736"/>
+        <location filename="../src/ClientController.cpp" line="1737"/>
         <source>Conectado.</source>
         <translation>Connected.</translation>
     </message>
     <message>
         <location filename="../src/ClientController.cpp" line="329"/>
-        <location filename="../src/ClientController.cpp" line="1720"/>
-        <location filename="../src/ClientController.cpp" line="1747"/>
-        <location filename="../src/ClientController.cpp" line="1761"/>
-        <location filename="../src/ClientController.cpp" line="1858"/>
+        <location filename="../src/ClientController.cpp" line="1729"/>
+        <location filename="../src/ClientController.cpp" line="1756"/>
+        <location filename="../src/ClientController.cpp" line="1770"/>
+        <location filename="../src/ClientController.cpp" line="1867"/>
         <source>Desconectado</source>
         <translation>Disconnected</translation>
     </message>
@@ -1007,23 +1028,23 @@
         <translation>Registration successful as %1.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1903"/>
+        <location filename="../src/ClientController.cpp" line="1912"/>
         <source>Sesion iniciada como %1.</source>
         <translation>Logged in as %1.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1907"/>
+        <location filename="../src/ClientController.cpp" line="1916"/>
         <source>Tú</source>
         <translation>You</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1917"/>
+        <location filename="../src/ClientController.cpp" line="1926"/>
         <source>Sesion iniciada, pero fallo restaurando el almacen local: %1</source>
         <translation>Logged in, but restoring local storage failed: %1</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1838"/>
-        <location filename="../src/ClientController.cpp" line="1902"/>
+        <location filename="../src/ClientController.cpp" line="1847"/>
+        <location filename="../src/ClientController.cpp" line="1911"/>
         <source>Conectado como %1.</source>
         <translation>Connected as %1.</translation>
     </message>
@@ -1033,27 +1054,27 @@
         <translation>Login error: %1</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1378"/>
+        <location filename="../src/ClientController.cpp" line="1387"/>
         <source>Ese archivo ya no esta disponible.</source>
         <translation>That file is no longer available.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1749"/>
+        <location filename="../src/ClientController.cpp" line="1758"/>
         <source>El servidor cerro la conexion.</source>
         <translation>The server closed the connection.</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1781"/>
+        <location filename="../src/ClientController.cpp" line="1790"/>
         <source>Conexion perdida. Reconectando...</source>
         <translation>Connection lost. Reconnecting...</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1792"/>
+        <location filename="../src/ClientController.cpp" line="1801"/>
         <source>Sin conexion. Reconectando...</source>
         <translation>Offline. Reconnecting...</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="1839"/>
+        <location filename="../src/ClientController.cpp" line="1848"/>
         <source>Conexion recuperada.</source>
         <translation>Connection restored.</translation>
     </message>
@@ -1063,7 +1084,7 @@
         <translation>Registration successful. Logging in...</translation>
     </message>
     <message numerus="yes">
-        <location filename="../src/ClientController.cpp" line="1884"/>
+        <location filename="../src/ClientController.cpp" line="1893"/>
         <source>%n mensaje(s) no llegaron a salir.</source>
         <translation>
             <numerusform>%n message was not sent.</numerusform>
@@ -1071,12 +1092,12 @@
         </translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="2064"/>
+        <location filename="../src/ClientController.cpp" line="2073"/>
         <source>No se pudo empezar a subir el archivo: %1</source>
         <translation>Could not start uploading the file: %1</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="2075"/>
+        <location filename="../src/ClientController.cpp" line="2084"/>
         <source>Fallo terminando de subir el archivo: %1</source>
         <translation>Failed finishing the file upload: %1</translation>
     </message>
@@ -1086,7 +1107,7 @@
         <translation>Could not decrypt a message from &apos;%1&apos;: %2</translation>
     </message>
     <message>
-        <location filename="../src/ClientController.cpp" line="2135"/>
+        <location filename="../src/ClientController.cpp" line="2144"/>
         <source>Error procesando mensaje del servidor: %1</source>
         <translation>Error processing message from server: %1</translation>
     </message>

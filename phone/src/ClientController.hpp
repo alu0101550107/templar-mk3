@@ -167,6 +167,9 @@ class ClientController : public QObject {
   // alcance por ahora.
   Q_INVOKABLE QString rememberedServerAddress() const;
   Q_INVOKABLE QString rememberedUsername() const;
+  // ¿Hay un vigilante que avise aunque la app no tenga la sesion abierta? Sigue
+  // en marcha si solo se cerro la app; al cerrar sesion se retira.
+  Q_INVOKABLE bool alertsArmed() const;
   // ¿Es la contraseña de la sesion abierta?
   Q_INVOKABLE bool checkPassword(const QString& password) const;
 

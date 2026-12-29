@@ -572,6 +572,15 @@ void ClientController::publishOpenConversation() {
 #endif
 }
 
+bool ClientController::alertsArmed() const {
+#ifdef Q_OS_ANDROID
+  return QJniObject::callStaticMethod<jboolean>(
+      kWatchConfig, "isActive", "(Landroid/content/Context;)Z", androidContext().object());
+#else
+  return false;
+#endif
+}
+
 bool ClientController::backgroundAlerts() const {
   return QSettings().value("notifications/background", true).toBool();
 }

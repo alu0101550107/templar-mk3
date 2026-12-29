@@ -79,6 +79,10 @@ final class WatchConfig {
         ConnectionService.start(context);
     }
 
+    static boolean isActive(Context context) {
+        return load(context) != null;
+    }
+
     // Token guardado, para retirarlo del servidor al cerrar sesion.
     static byte[] currentToken(Context context) {
         return new WatchConfig(prefs(context)).token;

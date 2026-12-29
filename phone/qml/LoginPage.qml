@@ -23,6 +23,13 @@ Page {
     // absoluto) necesitan su propio sitio donde guardarse.
     property string biometricError: ""
     property bool usedBiometric: false
+    property bool alertsOff: false
+
+    function refreshAlerts() {
+        // Sin ninguna cuenta usada aun no hay avisos que echar en falta.
+        alertsOff = controller.backgroundAlerts && !controller.alertsArmed()
+                    && controller.rememberedUsername().length > 0
+    }
 
     function signIn() {
         usedBiometric = false
@@ -35,6 +42,8 @@ Page {
     // automatico) para no disparar una navegacion no deseada en ese caso.
     Connections {
         target: controller
+        function onLoggedInChanged() { page.refreshAlerts() }
+        function onBackgroundAlertsChanged() { page.refreshAlerts() }
         function onAuthRejected() {
             if (!page.usedBiometric) return
             page.biometricError = qsTr("La huella es correcta, pero el servidor no acepta la contraseña guardada para '%1'. Entra escribiendola y vuelve a activar la huella en Ajustes.").arg(biometric.username)
@@ -75,6 +84,7 @@ Page {
         var savedUser = controller.rememberedUsername()
         if (savedUser.length > 0) userField.text = savedUser
         biometric.adopt(savedUser, savedHost)
+        refreshAlerts()
     }
 
     SettingsDialog {
@@ -167,6 +177,16 @@ Page {
             wrapMode: Text.WordWrap
             color: "#ff6b6b"
             font.bold: true
+            horizontalAlignment: Text.AlignHCenter
+            Layout.fillWidth: true
+        }
+
+        Label {
+            visible: page.alertsOff
+            text: qsTr("Avisos apagados: no te enteraras de mensajes nuevos hasta que inicies sesion.")
+            wrapMode: Text.WordWrap
+            color: "#ffb347"
+            font.pixelSize: theme.smallSize
             horizontalAlignment: Text.AlignHCenter
             Layout.fillWidth: true
         }

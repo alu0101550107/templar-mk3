@@ -28,6 +28,18 @@ Page {
         id: iconFont
         source: "assets/templar-icons.ttf"
     }
+    // El simbolo de apagado se confunde con "cerrar la app", y cerrar sesion
+    // deja el movil sin avisos.
+    ConfirmDialog {
+        id: logoutDialog
+        title: qsTr("Cerrar sesion")
+        message: controller.backgroundAlerts
+            ? qsTr("Dejaras de recibir avisos en este movil hasta que vuelvas a entrar. Para salir sin perderlos, basta con cerrar la app.")
+            : qsTr("Tendras que volver a escribir tu contraseña para entrar.")
+        confirmText: qsTr("Cerrar sesion")
+        tint: "#ff6b6b"
+        onAccepted: controller.disconnectFromServer()
+    }
     NewChatDialog {
         id: newChatDialog
     }
@@ -62,7 +74,7 @@ Page {
                 font.family: iconFont.name
                 font.pixelSize: 22
                 flat: true
-                onClicked: controller.disconnectFromServer()
+                onClicked: logoutDialog.open()
             }
             TemplarButton {
                 id: settingsButton
