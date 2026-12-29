@@ -84,7 +84,7 @@ if(ANDROID)
     # implemente como caracteristica real en vez de dejarlo como efecto
     # secundario no gestionado.
     QT_ANDROID_TARGET_SDK_VERSION 34
-    # Salen de la version del CMakeLists.txt raiz (1.0.7 -> 10007). Android
+    # Salen de la version del CMakeLists.txt raiz (1.1.0 -> 10100). Android
     # rechaza una actualizacion con un codigo menor que el instalado.
     QT_ANDROID_VERSION_NAME "${PROJECT_VERSION}"
     QT_ANDROID_VERSION_CODE ${_templar_version_code}

@@ -11,6 +11,30 @@ pero tambien se puede exponer directo a Internet con un dominio propio o DNS
 dinamico (ver `setup_letsencrypt.sh` y "Exposicion directa a Internet" mas
 abajo) -- no esta pensado como un servicio publico abierto a cualquiera.
 
+| PC (Linux) | |
+|---|---|
+| ![Chat en el PC](docs/capturas/pc-chat.png) | ![Entrada en el PC](docs/capturas/pc-entrada.png) |
+
+| Movil (Android) | | |
+|---|---|---|
+| ![Lista de chats](docs/capturas/movil-lista.png) | ![Un chat](docs/capturas/movil-chat.png) | ![Archivos de un chat](docs/capturas/movil-media.png) |
+
+(Nombres, mensajes y archivos inventados.)
+
+## Descargar
+
+- **Android 9 o posterior (arm64):** baja `templar.apk` de la
+  [ultima version](https://github.com/alu0101550107/templar-mk3/releases/latest) e
+  instalalo. Al abrirlo, acepta las notificaciones. Para que los avisos lleguen con la
+  app cerrada, quitale las restricciones de bateria (hay un boton en Ajustes) y, en
+  Xiaomi y similares, activa el inicio automatico.
+- **PC con Linux (Arch, Debian/Ubuntu):** clona el repositorio y ejecuta `./setup.sh`
+  (ver [Instalacion](#instalacion)).
+- **Servidor:** hace falta uno, tuyo o de alguien de confianza; no hay ninguno publico.
+
+> **La 1.1.0 no es compatible con las anteriores.** Servidor y clientes se actualizan a la
+> vez, y las cuentas hay que crearlas de nuevo.
+
 ## Caracteristicas
 
 - **Mensajeria 1 a 1** con cifrado Double Ratchet (mismo diseño que Signal):
@@ -38,23 +62,28 @@ abajo) -- no esta pensado como un servicio publico abierto a cualquiera.
   en los demas. Uno nuevo necesita la contrasena y un codigo que se escribe en otro
   que ya tengas, y recibe el historial cifrado (ver
   [docs/07-dispositivos.md](docs/07-dispositivos.md)).
-- **Chat contigo mismo** ("notas"), siempre la segunda conversacion de la
-  lista (justo despues de "Sistema"): se guarda en local y se copia, cifrado, a tus
-  otros dispositivos.
+- **Chat contigo mismo** ("Tú"), para notas y archivos: se guarda en local y se
+  copia, cifrado, a tus otros dispositivos.
 - **Persistencia local cifrada**: identidad, sesiones y todo el historial se
   guardan en disco cifrados con la contrasena de la cuenta (Argon2id +
   XChaCha20-Poly1305) -- si el servidor se resetea o pierdes la conexion, el
   historial local sigue ahi.
-- **Presencia en tiempo real**, contador de no leidos persistente, tema
-  visual personalizable, notificaciones de bandeja del sistema (escritorio)
-  o nativas (Android).
+- **Avisos sin Google** en Android: un servicio propio y ligero mantiene una
+  conexion con tu servidor y avisa aunque la app este cerrada o el movil se haya
+  reiniciado. Solo sabe que hay algo nuevo y de quien; el aviso nunca enseña el
+  texto. En el PC, notificaciones de la bandeja del sistema.
+- **Links, media y docs** de cada chat en un solo sitio (movil): toca el nombre.
+- **Reconexion automatica** (movil), entrada con **huella** (movil), presencia en
+  tiempo real, contador de no leidos y ultimo mensaje en la lista.
+- **Aspecto de terminal retro**, con colores y tamaño de letra ajustables. En
+  español e ingles.
 - **Busqueda dentro de una conversacion** con navegacion entre coincidencias.
 - **Separadores de fecha** entre mensajes de dias distintos, calculados al
   renderizar el historial (no se guardan como lineas aparte).
 - **TLS**, siempre, ademas del cifrado extremo a extremo de los mensajes.
-  Por defecto con anclaje de certificado (TOFU): el cliente recuerda la
-  huella la primera vez que se conecta a un servidor y avisa si cambiase mas
-  adelante sin motivo -- igual que `known_hosts` de SSH. Si el servidor tiene
+  Por defecto con anclaje de certificado (TOFU): la primera vez el cliente
+  enseña la huella del servidor y no envia nada hasta que la aceptas; si
+  cambiase mas adelante, avisa -- igual que `known_hosts` de SSH. Si el servidor tiene
   un dominio propio, `setup_letsencrypt.sh` lo cambia por un certificado real
   de Let's Encrypt, que el cliente valida de la forma normal (CA publica) en
   vez de solo por huella.
@@ -155,11 +184,18 @@ templar          # si se instalo con setup.sh
 ./build/client/templar_client   # o directamente el binario
 ```
 
-Introduce la IP/host y puerto del servidor, y regístrate. La primera vez que
-te conectes a un servidor nuevo, el cliente confía en su certificado TLS y
-recuerda su huella (como `known_hosts` de SSH); si esa huella cambiase en el
-futuro sin que hayas reinstalado el servidor, la conexión se corta con un
-aviso -- posible señal de un ataque de intermediario.
+Introduce la IP/host y puerto del servidor, un usuario y una contraseña, y pulsa
+**Registrarse**. La primera vez que te conectes a un servidor con certificado
+propio, el cliente te enseña su huella: compruébala con quien lo administra (el
+servidor la imprime al arrancar) antes de aceptarla. Si cambiase en el futuro sin
+que se haya reinstalado el servidor, la conexión se corta con un aviso -- posible
+señal de un ataque de intermediario.
+
+**Otro dispositivo:** inicia sesión en él con el mismo usuario, sin registrarte, y
+escribe el código que enseña en uno que ya tengas.
+
+**No hay recuperación de contraseña.** El historial está cifrado con ella: si la
+olvidas, se pierde.
 
 ## Tests
 
@@ -179,6 +215,8 @@ interferir con tu servidor real):
 ./build/client/templar_e2e_smoke 19999
 ./build/client/templar_gui_smoke 19999
 ./build/client/templar_group_smoke 19999
+./build/client/templar_link_smoke 19999
+./build/client/templar_hardening_smoke 19999
 
 # reregister_smoke necesita DOS servidores (simula un reseteo de servidor):
 ./build/server/templar_server 19998 /tmp/templar_test2.db &
@@ -187,7 +225,13 @@ interferir con tu servidor real):
 
 ## Limitaciones conocidas
 
+- **Sin auditar.** Usa algoritmos conocidos y libsodium, pero ninguna persona ajena
+  al proyecto ha revisado la implementacion.
+- **La primera clave de cada contacto se da por buena:** todavia no hay un codigo
+  que comparar para confirmar que el servidor no te ha dado otra. Si cambia
+  despues, si avisa.
 - **Sin editar ni borrar mensajes ya enviados.**
+- **El cliente de PC no reconecta solo** ni tiene la ficha de links, media y docs.
 - **Registro sigue siendo abierto** (con límite de tasa por IP, pero sin
   invitación ni aprobación) -- suficiente para un grupo pequeño no publicado
   en ningún sitio, pero no es control de acceso real. Tampoco hay ninguna

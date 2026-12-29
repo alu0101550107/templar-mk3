@@ -188,6 +188,9 @@ public class ConnectionService extends Service {
                 .setOnlyAlertOnce(true)
                 .setShowWhen(false)
                 .setPriority(NotificationCompat.PRIORITY_LOW)
+                // Android 12+ la esconde 10 s si no se pide: tras reiniciar parecia que
+                // los avisos no habian vuelto.
+                .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
                 .build();
     }
 

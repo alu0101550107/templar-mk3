@@ -26,11 +26,11 @@ echo "    Detectado: $DISTRO"
 
 echo "==> Instalando dependencias (puede pedir tu contrasena de sudo)..."
 if [ "$DISTRO" = "arch" ]; then
-  sudo pacman -Sy --needed --noconfirm base-devel cmake boost libsodium sqlite openssl qt6-base pkgconf
+  sudo pacman -Sy --needed --noconfirm base-devel cmake boost libsodium sqlite openssl qt6-base qt6-tools pkgconf
 elif [ "$DISTRO" = "debian" ]; then
   sudo apt-get update
   sudo apt-get install -y build-essential cmake libboost-dev libsodium-dev libsqlite3-dev \
-    libssl-dev openssl qt6-base-dev qt6-base-dev-tools pkg-config
+    libssl-dev openssl qt6-base-dev qt6-base-dev-tools qt6-tools-dev qt6-l10n-tools pkg-config
 fi
 
 echo "==> Configurando el proyecto con CMake..."
@@ -54,7 +54,7 @@ cat > "$DESKTOP_DIR/templar-client.desktop" <<EOF
 [Desktop Entry]
 Type=Application
 Name=Templar
-Comment=Cliente de chat P2P cifrado extremo a extremo
+Comment=Cliente de chat cifrado extremo a extremo
 Exec=$CLIENT_BIN
 Icon=$ICON_PATH
 Terminal=false

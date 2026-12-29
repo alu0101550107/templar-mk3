@@ -1905,8 +1905,7 @@ void MainWindow::onLoggedIn() {
   logSystem(tr("Sesion iniciada como %1.").arg(QString::fromStdString(myUsername_)));
   stack_->setCurrentWidget(chatPage_);
 
-  // Antes de cargar el historial, para que quede siempre la segunda, justo
-  // despues de "Sistema".
+  // Antes de cargar el historial, para que este aunque no haya notas.
   ensureConversationListed(myUsername_, tr("Tú"));
   try {
     loadHistoryFromStore();

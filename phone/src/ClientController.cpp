@@ -1911,8 +1911,7 @@ void ClientController::onLoggedIn(bool resumed) {
   setStatusText(tr("Conectado como %1.").arg(username()));
   logSystem(tr("Sesion iniciada como %1.").arg(username()));
 
-  // Antes de cargar el historial, para que quede siempre la segunda, justo
-  // despues de "Sistema". Uno mismo siempre esta "en linea".
+  // Antes de cargar el historial, para que este aunque no haya notas. Uno mismo siempre esta "en linea".
   conversations_.upsert(username(), tr("Tú"), false);
   conversations_.setOnline(username(), true);
   try {
