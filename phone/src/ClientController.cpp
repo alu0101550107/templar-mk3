@@ -21,6 +21,7 @@
 
 #include "AttachmentLink.hpp"
 #include "DebugLog.hpp"
+#include "Language.hpp"
 #include "templar/Wire.hpp"
 #include "templar/crypto/Identity.hpp"
 
@@ -82,6 +83,23 @@ bool isImageFilename(const QString& filename) {
   return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif" || ext == "webp" ||
          ext == "bmp" || ext == "heic" || ext == "heif";
 }
+
+#ifdef Q_OS_ANDROID
+constexpr char kNotificationHelper[] = "com/templar/phone/NotificationHelper";
+constexpr char kWatchConfig[] = "com/templar/phone/WatchConfig";
+
+QJniObject androidContext() { return QNativeInterface::QAndroidApplication::context(); }
+
+Bytes toBytes(const QJniObject& array) {
+  if (!array.isValid()) return {};
+  QJniEnvironment env;
+  const auto jarray = array.object<jbyteArray>();
+  Bytes out(static_cast<size_t>(env->GetArrayLength(jarray)));
+  env->GetByteArrayRegion(jarray, 0, static_cast<jsize>(out.size()),
+                          reinterpret_cast<jbyte*>(out.data()));
+  return out;
+}
+#endif
 }  // namespace
 
 ClientController* ClientController::instance_ = nullptr;
@@ -371,20 +389,101 @@ void ClientController::stopBackgroundConnectionService() {
 #endif
 }
 
-void ClientController::showSystemNotification(const QString& title, const QString& text) {
+void ClientController::notifyMessage(quint32 mailboxId, const std::string& conversationKey,
+                                     const QString& title, const std::string& sender) {
 #ifdef Q_OS_ANDROID
-  QJniObject activity = QNativeInterface::QAndroidApplication::context();
-  if (!activity.isValid()) return;
-  QJniObject jTitle = QJniObject::fromString(title);
-  QJniObject jText = QJniObject::fromString(text);
+  const bool isGroup = conversationKey != sender;
   QJniObject::callStaticMethod<void>(
-      "com/templar/phone/NotificationHelper", "show",
-      "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V", activity.object(),
-      jTitle.object<jstring>(), jText.object<jstring>());
+      kNotificationHelper, "onEvent",
+      "(Landroid/content/Context;IJLjava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+      androidContext().object(), jint(isGroup ? 1 : 0), jlong(mailboxId),
+      QJniObject::fromString(QString::fromStdString(conversationKey)).object<jstring>(),
+      QJniObject::fromString(title).object<jstring>(),
+      QJniObject::fromString(QString::fromStdString(sender)).object<jstring>());
 #else
+  Q_UNUSED(mailboxId);
+  Q_UNUSED(conversationKey);
   Q_UNUSED(title);
-  Q_UNUSED(text);
+  Q_UNUSED(sender);
 #endif
+}
+
+void ClientController::publishOpenConversation() {
+#ifdef Q_OS_ANDROID
+  const QJniObject key = activeConversationKey_.isNull()
+                             ? QJniObject()
+                             : QJniObject::fromString(activeConversationKey_);
+  QJniObject::callStaticMethod<void>(kNotificationHelper, "setOpenConversation",
+                                     "(Landroid/content/Context;Ljava/lang/String;)V",
+                                     androidContext().object(), key.object<jstring>());
+#endif
+}
+
+bool ClientController::backgroundAlerts() const {
+  return QSettings().value("notifications/background", true).toBool();
+}
+
+void ClientController::setBackgroundAlerts(bool value) {
+  if (backgroundAlerts() == value) return;
+  QSettings().setValue("notifications/background", value);
+  if (value) {
+    registerWatch();
+  } else {
+    unregisterWatch();
+    // Sin vigilante, el servicio vuelve a sostener la conexion de la app.
+    if (loggedIn_) startBackgroundConnectionService();
+  }
+  emit backgroundAlertsChanged();
+}
+
+void ClientController::registerWatch() {
+  if (!online_ || !backgroundAlerts()) return;
+#ifdef Q_OS_ANDROID
+  const bool english = templar::currentLanguage() != templar::Language::Spanish;
+  const Bytes token = toBytes(QJniObject::callStaticObjectMethod(
+      kWatchConfig, "prepare",
+      "(Landroid/content/Context;Ljava/lang/String;ILjava/lang/String;Ljava/lang/String;Z)[B",
+      androidContext().object(), QJniObject::fromString(host_).object<jstring>(), jint(port_),
+      QJniObject::fromString(username()).object<jstring>(),
+      QJniObject::fromString(net_.rememberedCertificate(host_, port_)).object<jstring>(),
+      jboolean(english)));
+  Writer w;
+  w.u8(1);
+  w.blob(token);
+  net_.sendFrame(MsgType::SetWatch, w.take());
+#endif
+}
+
+void ClientController::unregisterWatch() {
+#ifdef Q_OS_ANDROID
+  if (online_) {
+    const Bytes token = toBytes(QJniObject::callStaticObjectMethod(
+        kWatchConfig, "currentToken", "(Landroid/content/Context;)[B", androidContext().object()));
+    if (!token.empty()) {
+      Writer w;
+      w.u8(0);
+      w.blob(token);
+      net_.sendFrame(MsgType::SetWatch, w.take());
+    }
+  }
+  QJniObject::callStaticMethod<void>(kWatchConfig, "clear", "(Landroid/content/Context;)V",
+                                     androidContext().object());
+#endif
+}
+
+void ClientController::openRequestedConversation() {
+#ifdef Q_OS_ANDROID
+  const QJniObject key = QJniObject::callStaticObjectMethod(
+      "com/templar/phone/TemplarActivity", "popRequestedConversation", "()Ljava/lang/String;");
+  if (key.isValid()) requestedConversation_ = key.toString();
+#endif
+  if (!loggedIn_ || requestedConversation_.isEmpty()) return;
+  // Un grupo no esta en la lista hasta que llega MyGroups, ni un contacto nuevo
+  // hasta su primer mensaje: se vuelve a probar con cada frame.
+  if (!conversations_.contains(requestedConversation_)) return;
+  const QString chat = std::exchange(requestedConversation_, QString());
+  emit openConversationRequested(chat, conversations_.nameOf(chat),
+                                 conversations_.isGroupChat(chat));
 }
 
 bool ClientController::isIgnoringBatteryOptimizations() const {
@@ -637,11 +736,13 @@ void ClientController::setActiveConversation(const QString& key) {
   auto it = conversationHistory_.find(key.toStdString());
   history_.setLines(it != conversationHistory_.end() ? it->second : std::vector<ChatLine>{});
   clearUnread(key.toStdString());
+  publishOpenConversation();
 }
 
 void ClientController::clearActiveConversation() {
   cancelReply();
   activeConversationKey_ = QString();
+  publishOpenConversation();
   history_.setLines({});
 }
 
@@ -1516,7 +1617,9 @@ void ClientController::onAppForeground() {
   checkConnectionNow();
   if (loggedIn_ && !activeConversationKey_.isEmpty()) {
     clearUnread(activeConversationKey_.toStdString());
+    publishOpenConversation();
   }
+  openRequestedConversation();
 }
 
 void ClientController::resumeSession() {
@@ -1535,10 +1638,13 @@ void ClientController::resumeSession() {
     if (!peer.isEmpty() && peer != username()) subscribePresence(peer);
   }
   ensureOneTimePrekeys();
+  registerWatch();
   outbox_.resume();
 }
 
 void ClientController::endSession() {
+  unregisterWatch();
+  requestedConversation_.clear();
   reconnectTimer_.stop();
   probeTimer_.stop();
   reconnectAttempt_ = 0;
@@ -1717,6 +1823,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
           setStatusText(tr("Conectado como %1.").arg(QString::fromStdString(myUsername_)));
         }
         ensureOneTimePrekeys();
+        registerWatch();
 
         emit loginSucceeded();
         break;
@@ -1953,9 +2060,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
                      QString::fromStdString(decoded.replyToSender),
                      QString::fromStdString(decoded.replyToText));
               if (!isBeingRead(qsender)) markUnread(sender);
-              if (!isBeingRead(qsender)) {
-                showSystemNotification(qsender, tr("Nuevo mensaje"));
-              }
+              notifyMessage(mailboxId, sender, qsender, sender);
               break;
             }
             case PayloadKind::FileBlobPointer:
@@ -1968,9 +2073,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
                                        QString::fromStdString(decoded.filename),
                                        decoded.fileSize, decoded.fileKey, decoded.fileHeader,
                                        sentAt);
-              if (!isBeingRead(QString::fromStdString(sender))) {
-                showSystemNotification(QString::fromStdString(sender), tr("Nuevo archivo"));
-              }
+              notifyMessage(mailboxId, sender, QString::fromStdString(sender), sender);
               break;
             case PayloadKind::FileMeta:
             case PayloadKind::FileChunk:
@@ -2028,18 +2131,13 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
                    QString::fromStdString(decoded.replyToText));
             if (!isBeingRead(QString::fromStdString(groupId))) markUnread(groupId);
             QString qGroupId = QString::fromStdString(groupId);
-            if (!isBeingRead(qGroupId)) {
-              showSystemNotification(conversations_.nameOf(qGroupId), tr("Nuevo mensaje"));
-            }
+            notifyMessage(mailboxId, groupId, conversations_.nameOf(qGroupId), sender);
           } else if (decoded.kind == PayloadKind::FileBlobPointer) {
             onFileBlobPointerReceived(groupId, sender, decoded.blobId,
                                      QString::fromStdString(decoded.filename), decoded.fileSize,
                                      decoded.fileKey, decoded.fileHeader, sentAt);
             QString qGroupId = QString::fromStdString(groupId);
-            if (!isBeingRead(qGroupId)) {
-              showSystemNotification(conversations_.nameOf(qGroupId),
-                                     tr("Nuevo archivo de %1").arg(QString::fromStdString(sender)));
-            }
+            notifyMessage(mailboxId, groupId, conversations_.nameOf(qGroupId), sender);
           }
           // FileMeta/FileChunk/FileEnd (formato viejo): se ignoran, ver el
           // comentario equivalente en el case DeliverMsg.
@@ -2051,6 +2149,17 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
         Writer ack;
         ack.u32(mailboxId);
         net_.sendFrame(MsgType::Ack, ack.take());
+        break;
+      }
+      case MsgType::SetWatchOk: {
+        Reader r(payload);
+        // El usuario ha podido desactivarlos mientras llegaba la respuesta.
+        if (r.u8() == 0 || !loggedIn_ || !backgroundAlerts()) break;
+#ifdef Q_OS_ANDROID
+        QJniObject::callStaticMethod<void>(kWatchConfig, "activate",
+                                           "(Landroid/content/Context;)V",
+                                           androidContext().object());
+#endif
         break;
       }
       case MsgType::GroupInvite: {
@@ -2074,6 +2183,7 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
   } catch (const std::exception& e) {
     setErrorText(tr("Error procesando mensaje del servidor: %1").arg(QString::fromUtf8(e.what())));
   }
+  if (type == MsgType::LoginOk || !requestedConversation_.isEmpty()) openRequestedConversation();
 }
 
 }  // namespace templar::phone

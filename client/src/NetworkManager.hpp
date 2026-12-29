@@ -37,6 +37,10 @@ class NetworkManager : public QObject {
   // vuelve a conectar al mismo sitio.
   void trustCertificateAndReconnect(const QString& host, quint16 port, const QString& fingerprint);
 
+  // Huella (hexadecimal) del certificado autofirmado en el que se confia, "CA"
+  // si lo avala una autoridad, o vacio si no se conoce ese servidor.
+  static QString rememberedCertificate(const QString& host, quint16 port);
+
  signals:
   // Solo se emite tras completarse el handshake TLS Y pasar la comprobacion
   // TOFU -- a diferencia de QTcpSocket::connected, que solo confirma que el
@@ -61,7 +65,6 @@ class NetworkManager : public QObject {
  private:
   // Lo que se recuerda de cada host:puerto: la huella de su certificado
   // autofirmado, o kCaMarker si se presento con uno de una CA reconocida.
-  static QString rememberedCertificate(const QString& host, quint16 port);
   static void rememberCertificate(const QString& host, quint16 port, const QString& value);
   static QString knownHostsFilePath();
   void enableKeepAlive();

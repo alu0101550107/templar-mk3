@@ -33,12 +33,14 @@ public class AppStateTracker implements Application.ActivityLifecycleCallbacks {
     @Override
     public void onActivityStarted(Activity activity) {
         startedCount++;
-        if (startedCount == 1) {
-            try {
-                nativeOnForeground();
-            } catch (UnsatisfiedLinkError e) {
-                // Primer arranque: el codigo nativo aun no esta cargado.
-            }
+        if (startedCount == 1) notifyForeground();
+    }
+
+    static void notifyForeground() {
+        try {
+            nativeOnForeground();
+        } catch (UnsatisfiedLinkError e) {
+            // Primer arranque: el codigo nativo aun no esta cargado.
         }
     }
 

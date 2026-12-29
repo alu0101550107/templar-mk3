@@ -77,6 +77,8 @@ Page {
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 24
+        anchors.topMargin: 24 + (page.ApplicationWindow.window ? page.ApplicationWindow.window.safeTop : 0)
+        anchors.bottomMargin: 24 + (page.ApplicationWindow.window ? page.ApplicationWindow.window.safeBottom : 0)
         spacing: 16
 
         Label {

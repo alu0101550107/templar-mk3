@@ -62,6 +62,14 @@ class Database {
     int64_t createdAt = 0;
   };
 
+  // Lo justo de un mensaje pendiente para avisar de el (ver MsgType::Watch).
+  struct PendingSummary {
+    int64_t id;
+    std::string senderUsername;
+    std::string groupId;  // vacío si es un mensaje 1-a-1
+    std::string groupName;
+  };
+
   struct GroupRecord {
     std::string id;
     std::string name;
@@ -115,6 +123,16 @@ class Database {
   // Solo borra la fila si pertenece realmente a `username` (evita que un
   // usuario borre mensajes ajenos falsificando el id).
   void ackMessage(int64_t mailboxId, const std::string& username);
+
+  std::vector<PendingSummary> fetchPendingSummaries(const std::string& username, int64_t sinceId);
+
+  // --- Tokens de aviso (ver MsgType::SetWatch) ---
+  // Se guardan los kMaxWatchTokens mas recientes de cada usuario, que son los
+  // de sus ultimos moviles.
+  static constexpr int kMaxWatchTokens = 5;
+  void addWatchToken(const std::string& username, const Bytes& tokenHash);
+  void removeWatchToken(const std::string& username, const Bytes& tokenHash);
+  bool isWatchToken(const std::string& username, const Bytes& tokenHash);
 
   // --- Grupos ---
 

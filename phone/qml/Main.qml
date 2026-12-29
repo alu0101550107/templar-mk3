@@ -64,6 +64,16 @@ ApplicationWindow {
         highlightedText: theme.background
     }
 
+    // La app ocupa la pantalla entera, tambien detras de la barra de estado. Lo
+    // que no puede quedar tapado se aparta con safeTop/safeBottom; por eso los
+    // margenes automaticos de ApplicationWindow van a cero.
+    flags: isMobilePlatform
+        ? Qt.Window | Qt.ExpandedClientAreaHint | Qt.NoTitleBarBackgroundHint : Qt.Window
+    topPadding: 0
+    bottomPadding: 0
+    readonly property real safeTop: stackView.SafeArea.margins.top
+    readonly property real safeBottom: stackView.SafeArea.margins.bottom
+
     visible: true
     title: "Templar"
 

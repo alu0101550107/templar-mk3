@@ -31,6 +31,28 @@ constexpr size_t kMaxMailboxFlushBytes = 16 * 1024 * 1024;
 
 constexpr size_t kMaxUsernameBytes = 64;
 
+constexpr size_t kWatchTokenBytes = 32;
+enum WatchKind : uint8_t { kWatchMessage = 0, kWatchGroupMessage = 1, kWatchInvite = 2 };
+
+// El token es aleatorio de 256 bits: basta un hash rapido para que una copia
+// de la base de datos no sirva para vigilar a nadie.
+Bytes hashWatchToken(const Bytes& token) {
+  Bytes out(crypto_generichash_BYTES);
+  crypto_generichash(out.data(), out.size(), token.data(), token.size(), nullptr, 0);
+  return out;
+}
+
+Bytes watchEvent(uint8_t kind, int64_t id, const std::string& conversationKey,
+                 const std::string& title, const std::string& sender) {
+  Writer w;
+  w.u8(kind);
+  w.u64(static_cast<uint64_t>(id));
+  w.str(conversationKey);
+  w.str(title);
+  w.str(sender);
+  return w.take();
+}
+
 bool hasControlChars(const std::string& text) {
   return std::any_of(text.begin(), text.end(),
                      [](unsigned char c) { return c < 0x20 || c == 0x7f; });
@@ -113,6 +135,15 @@ void Router::handleFrame(const std::shared_ptr<Session>& session, MsgType type,
         break;
       case MsgType::UploadBlobEnd:
         handleUploadBlobEnd(session, payload);
+        break;
+      case MsgType::SetWatch:
+        handleSetWatch(session, payload);
+        break;
+      case MsgType::Watch:
+        handleWatch(session, payload);
+        break;
+      case MsgType::Ping:
+        handlePing(session);
         break;
       case MsgType::DownloadBlob:
         handleDownloadBlob(session, payload);
@@ -459,6 +490,8 @@ void Router::relayEncryptedMessage(const std::shared_ptr<Session>& session,
     recipientSession->deliver(groupId.empty() ? MsgType::DeliverMsg : MsgType::DeliverGroupMsg,
                               deliverPayload);
   }
+  notifyWatchers(recipient, groupId.empty() ? kWatchMessage : kWatchGroupMessage, mailboxId,
+                 groupId.empty() ? session->username() : groupId, session->username());
   // Si el destinatario no está conectado ahora mismo, el mensaje ya quedó
   // en `mailbox` y se entregará en su próximo login (flushMailbox).
 }
@@ -563,6 +596,103 @@ void Router::pushGroupInvite(const std::shared_ptr<Session>& session, int64_t in
   session->deliver(MsgType::GroupInvite, w.take());
 }
 
+void Router::handleSetWatch(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  if (!session->isLoggedIn()) return;
+
+  Reader r(payload);
+  bool enable = r.u8() != 0;
+  Bytes token = r.blob();
+  if (token.size() != kWatchTokenBytes) return;
+  Bytes hash = hashWatchToken(token);
+
+  if (enable) {
+    db_.addWatchToken(session->username(), hash);
+  } else {
+    db_.removeWatchToken(session->username(), hash);
+    std::lock_guard<std::mutex> lock(onlineMutex_);
+    auto it = watchers_.find(session->username());
+    if (it != watchers_.end()) {
+      it->second.erase(hash);
+      if (it->second.empty()) watchers_.erase(it);
+    }
+  }
+
+  Writer w;
+  w.u8(enable ? 1 : 0);
+  session->deliver(MsgType::SetWatchOk, w.take());
+}
+
+void Router::handleWatch(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  if (session->isLoggedIn() || session->isWatching()) return;
+
+  Reader r(payload);
+  std::string username = r.str();
+  Bytes token = r.blob();
+  auto sinceMessage = static_cast<int64_t>(r.u64());
+  auto sinceInvite = static_cast<int64_t>(r.u64());
+
+  // Un token caducado no cuenta como login fallido: lo mandaria una y otra vez
+  // el movil de alguien legitimo, y fail2ban acabaria bloqueandolo.
+  Bytes hash = token.size() == kWatchTokenBytes ? hashWatchToken(token) : Bytes();
+  if (hash.empty() || !db_.isWatchToken(username, hash)) {
+    session->deliver(MsgType::WatchErr, {});
+    return;
+  }
+
+  session->setWatching(username);
+  {
+    std::lock_guard<std::mutex> lock(onlineMutex_);
+    watchers_[username][hash] = session;
+  }
+  session->deliver(MsgType::WatchOk, {});
+
+  // Despues de apuntarlo en watchers_: lo que llegue entre medias puede salir
+  // dos veces, pero nunca perderse.
+  for (const auto& row : db_.fetchPendingSummaries(username, sinceMessage)) {
+    bool group = !row.groupId.empty();
+    session->deliver(MsgType::WatchEvent,
+                     watchEvent(group ? kWatchGroupMessage : kWatchMessage, row.id,
+                                group ? row.groupId : row.senderUsername,
+                                group ? row.groupName : row.senderUsername, row.senderUsername));
+  }
+  for (const auto& row : db_.fetchPendingInvites(username)) {
+    if (row.id <= sinceInvite) continue;
+    session->deliver(MsgType::WatchEvent, watchEvent(kWatchInvite, row.id, row.groupId,
+                                                     row.groupName, row.inviterUsername));
+  }
+}
+
+void Router::handlePing(const std::shared_ptr<Session>& session) {
+  if (session->isWatching()) {
+    session->touchWatch();
+  } else if (!session->isLoggedIn()) {
+    return;
+  }
+  session->deliver(MsgType::Pong, {});
+}
+
+void Router::notifyWatchers(const std::string& username, uint8_t kind, int64_t id,
+                            const std::string& conversationKey, const std::string& sender) {
+  std::vector<std::shared_ptr<Session>> targets;
+  {
+    std::lock_guard<std::mutex> lock(onlineMutex_);
+    auto it = watchers_.find(username);
+    if (it == watchers_.end()) return;
+    for (const auto& [_, weakSession] : it->second) {
+      if (auto watcher = weakSession.lock()) targets.push_back(std::move(watcher));
+    }
+  }
+  if (targets.empty()) return;
+
+  std::string title = sender;
+  if (kind != kWatchMessage) {
+    auto group = db_.findGroup(conversationKey);
+    title = group ? group->name : "";
+  }
+  Bytes payload = watchEvent(kind, id, conversationKey, title, sender);
+  for (const auto& watcher : targets) watcher->deliver(MsgType::WatchEvent, payload);
+}
+
 std::shared_ptr<Session> Router::findOnline(const std::string& username) {
   std::lock_guard<std::mutex> lock(onlineMutex_);
   auto it = online_.find(username);
@@ -625,6 +755,7 @@ void Router::handleInviteToGroup(const std::shared_ptr<Session>& session, const 
     pushGroupInvite(inviteeSession, inviteId, groupId, group->name, session->username());
   }
   // Si esta offline, se le manda al hacer login (flushGroupInvites).
+  notifyWatchers(invitee, kWatchInvite, inviteId, groupId, session->username());
 }
 
 void Router::handleAcceptGroupInvite(const std::shared_ptr<Session>& session, const Bytes& payload) {
@@ -838,6 +969,17 @@ void Router::handleDownloadBlob(const std::shared_ptr<Session>& session, const B
 void Router::onDisconnect(const std::shared_ptr<Session>& session) {
   unregisterConnection(session->remoteAddress());
 
+  if (session->isWatching()) {
+    std::lock_guard<std::mutex> lock(onlineMutex_);
+    auto it = watchers_.find(session->watchedUser());
+    if (it == watchers_.end()) return;
+    std::erase_if(it->second, [&](const auto& entry) {
+      auto watcher = entry.second.lock();
+      return !watcher || watcher == session;
+    });
+    if (it->second.empty()) watchers_.erase(it);
+    return;
+  }
   if (!session->isLoggedIn()) return;
 
   bool wentOffline = false;

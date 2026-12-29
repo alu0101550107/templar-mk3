@@ -19,7 +19,62 @@ public class TemplarActivity extends org.qtproject.qt.android.bindings.QtActivit
     @Override
     public void onCreate(android.os.Bundle savedInstanceState) {
         AppStateTracker.register(getApplication());
+        alive = true;
+        // Al recrearse por el sistema llega el mismo Intent de la primera vez.
+        if (savedInstanceState == null) takeConversation(getIntent());
         super.onCreate(savedInstanceState);
+        drawBehindSystemBars();
+    }
+
+    // La app pinta tambien detras de las barras del sistema (ver Main.qml). Qt lo
+    // pide solo hasta Android 15: del 16 en adelante cree que viene activado, y
+    // eso solo es cierto con targetSdk 35 o mas. Sin esto, alli la ventana se
+    // queda desplazada hacia abajo.
+    private void drawBehindSystemBars() {
+        android.view.Window window = getWindow();
+        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window, false);
+        window.setStatusBarColor(android.graphics.Color.TRANSPARENT);
+        window.setNavigationBarColor(android.graphics.Color.TRANSPARENT);
+        // El fondo es oscuro: con el movil en modo claro, los iconos saldrian
+        // negros sobre negro.
+        androidx.core.view.WindowInsetsControllerCompat bars =
+                androidx.core.view.WindowCompat.getInsetsController(window, window.getDecorView());
+        bars.setAppearanceLightStatusBars(false);
+        bars.setAppearanceLightNavigationBars(false);
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        drawBehindSystemBars();
+    }
+
+    private static volatile boolean alive;
+    private static String requestedConversation;
+
+    static boolean isAlive() {
+        return alive;
+    }
+
+    private static synchronized void takeConversation(Intent intent) {
+        String key = intent == null ? null
+                : intent.getStringExtra(NotificationHelper.EXTRA_CONVERSATION);
+        if (key != null) requestedConversation = key;
+    }
+
+    // Chat del aviso que se ha pulsado, o null. Lo recoge ClientController cuando
+    // ya puede abrirlo, que puede ser despues de iniciar sesion.
+    public static synchronized String popRequestedConversation() {
+        String key = requestedConversation;
+        requestedConversation = null;
+        return key;
+    }
+
+    @Override
+    protected void onNewIntent(Intent intent) {
+        super.onNewIntent(intent);
+        takeConversation(intent);
+        AppStateTracker.notifyForeground();
     }
 
     @Override
@@ -46,6 +101,7 @@ public class TemplarActivity extends org.qtproject.qt.android.bindings.QtActivit
     @Override
     protected void onDestroy() {
         if (isFinishing()) {
+            ConnectionService.prepareForKill(this);
             android.os.Process.killProcess(android.os.Process.myPid());
             return;
         }

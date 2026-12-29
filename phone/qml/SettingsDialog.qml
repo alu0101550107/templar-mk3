@@ -361,7 +361,7 @@ Dialog {
             }
 
             Label {
-                text: qsTr("Notificaciones en segundo plano")
+                text: qsTr("Avisos de mensajes")
                 color: theme.accent
                 font.bold: true
                 wrapMode: Text.WordWrap
@@ -369,8 +369,23 @@ Dialog {
                 Layout.topMargin: 8
             }
 
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    text: qsTr("Avisar tambien con la app cerrada")
+                    color: theme.foreground
+                    wrapMode: Text.WordWrap
+                    Layout.fillWidth: true
+                }
+                // Se aplica al momento, sin esperar a Guardar.
+                Switch {
+                    checked: controller.backgroundAlerts
+                    onToggled: controller.backgroundAlerts = checked
+                }
+            }
+
             Label {
-                text: qsTr("Android para el proceso de Templar para ahorrar bateria si no le das permiso explicito -- sin esto pueden dejar de llegarte mensajes con la app minimizada.")
+                text: qsTr("Sin Google: Templar mantiene su propia conexion con tu servidor. El aviso dice quien te escribe, nunca el texto. Para que Android no la corte, dale este permiso:")
                 color: theme.foreground
                 wrapMode: Text.WordWrap
                 Layout.fillWidth: true

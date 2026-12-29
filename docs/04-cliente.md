@@ -211,6 +211,29 @@ sigue viva se manda un `LookupUser` del propio usuario y se espera 8 s.
 
 El escritorio no reconecta solo.
 
+### Avisos con la app cerrada, sin Google
+
+Quitar la app de recientes mata el proceso (en HyperOS siempre: se ve como
+`SwipeUpClean` en `adb shell dumpsys activity exit-info com.templar.phone`), asi
+que la conexion de `ClientController` no sirve para avisar. Lo hace un
+**vigilante** aparte, en Java y sin Qt:
+
+1. Tras el login, la app registra en el servidor un token aleatorio
+   (`SetWatch`). Solo sirve para saber que hay mensajes y de quien: con el no se
+   puede leer, enviar ni confirmar nada, y la contraseña no se guarda.
+2. `ConnectionService` (servicio en primer plano) aloja a `Watcher`, que abre su
+   propia conexion TLS con ese token, comprueba el certificado aceptado en la
+   app y recibe un `WatchEvent` por mensaje.
+3. `NotificationHelper` enseña un aviso por conversacion. El id del mensaje evita
+   repetirlo si tambien llega por la app.
+
+Si el sistema mata el proceso lo levantan `START_STICKY`, una alarma cada 5
+minutos (que ademas comprueba la conexion con un `Ping`) y `BootReceiver` al
+reiniciar el movil. No se mantiene la CPU despierta: el paquete que llega la
+despierta, y se retiene solo unos segundos.
+
+Para depurar: `adb logcat -s TemplarWatch TemplarNotif`.
+
 El aspecto es el de una terminal: JetBrains Mono, lineas de barrido, cada
 mensaje como `[hora] nombre>` y color propio para cada lado. El tamaño de
 letra (`ThemeController::textSize`, de 13 a 24) se cambia en Ajustes; los

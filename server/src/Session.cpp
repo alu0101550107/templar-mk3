@@ -28,12 +28,15 @@ void Session::start() {
 }
 
 asio::awaitable<void> Session::watchPreAuthTimeout() {
-  boost::system::error_code ec;
-  co_await preAuthTimer_.async_wait(asio::redirect_error(asio::use_awaitable, ec));
-  // ec = el timer se cancelo (login/registro exitoso via setUsername(), o
-  // la sesion ya se cerro por otro motivo) -- en cualquier caso, nada que
-  // hacer. Sin ec = de verdad paso kPreAuthTimeout sin autenticarse.
-  if (ec) co_return;
+  // Se sale con el plazo cumplido (hay que cerrar) o cancelado: por un
+  // login/registro correcto o porque la sesion ya acabo. Si es un vigilante,
+  // cancelado significa que touchWatch() puso un plazo nuevo.
+  for (;;) {
+    boost::system::error_code ec;
+    co_await preAuthTimer_.async_wait(asio::redirect_error(asio::use_awaitable, ec));
+    if (!ec) break;
+    if (closed_ || !isWatching()) co_return;
+  }
 
   boost::system::error_code closeEc;
   socket_.lowest_layer().close(closeEc);
@@ -152,6 +155,8 @@ asio::awaitable<void> Session::run() {
   }
 
   router_.onDisconnect(shared_from_this());
+  closed_ = true;
+  preAuthTimer_.cancel();
 
   // Cierre a nivel TCP directamente (sin el close_notify de TLS): esto es
   // una desconexion, no un cierre ordenado, y ya estamos en el manejador de

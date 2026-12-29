@@ -1,6 +1,7 @@
 #pragma once
 
 #include <chrono>
+#include <map>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -49,6 +50,9 @@ class Router {
   void handleSendMsg(const std::shared_ptr<Session>& session, const templar::proto::Bytes& payload);
   void handlePublishOtpk(const std::shared_ptr<Session>& session,
                          const templar::proto::Bytes& payload);
+  void handleSetWatch(const std::shared_ptr<Session>& session, const templar::proto::Bytes& payload);
+  void handleWatch(const std::shared_ptr<Session>& session, const templar::proto::Bytes& payload);
+  void handlePing(const std::shared_ptr<Session>& session);
   void handleAck(const std::shared_ptr<Session>& session, const templar::proto::Bytes& payload);
   void handleSubscribePresence(const std::shared_ptr<Session>& session,
                                const templar::proto::Bytes& payload);
@@ -136,6 +140,11 @@ class Router {
                        const std::string& groupId, const std::string& groupName,
                        const std::string& inviter);
 
+  // Avisa a los vigilantes de `username`, este o no conectada su app: es el
+  // movil quien descarta lo que ya ha enseñado, por el id.
+  void notifyWatchers(const std::string& username, uint8_t kind, int64_t id,
+                      const std::string& conversationKey, const std::string& sender);
+
   std::shared_ptr<Session> findOnline(const std::string& username);
 
   // Avisa a todos los suscriptores vivos de `username` que su estado en
@@ -146,6 +155,11 @@ class Router {
   BlobStore& blobStore_;
   std::mutex onlineMutex_;
   std::unordered_map<std::string, std::weak_ptr<Session>> online_;
+
+  // usuario -> hash del token -> conexion. Una por token: si el movil vuelve a
+  // conectar, la anterior sobra.
+  std::unordered_map<std::string, std::map<templar::proto::Bytes, std::weak_ptr<Session>>>
+      watchers_;
 
   // Suscripciones de presencia: solo en memoria, se pierden al desconectar
   // -- no hay ningun concepto de "lista de contactos" persistente en el

@@ -302,6 +302,7 @@ Page {
     ColumnLayout {
         anchors.fill: parent
         anchors.margins: 8
+        anchors.bottomMargin: 8 + (page.ApplicationWindow.window ? page.ApplicationWindow.window.safeBottom : 0)
         spacing: 8
 
         TemplarStatus {

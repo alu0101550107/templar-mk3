@@ -174,6 +174,14 @@ Database::Database(const std::string& path) {
       ");");
 
   execOrThrow(
+      "CREATE TABLE IF NOT EXISTS watch_tokens ("
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "  username TEXT NOT NULL,"
+      "  token_hash BLOB NOT NULL,"
+      "  UNIQUE (username, token_hash)"
+      ");");
+
+  execOrThrow(
       "CREATE TABLE IF NOT EXISTS blobs ("
       "  id TEXT PRIMARY KEY,"
       "  owner_username TEXT NOT NULL,"
@@ -363,6 +371,66 @@ void Database::ackMessage(int64_t mailboxId, const std::string& username) {
   if (sqlite3_step(s) != SQLITE_DONE) {
     throw std::runtime_error(std::string("ackMessage fallo: ") + sqlite3_errmsg(db_));
   }
+}
+
+std::vector<Database::PendingSummary> Database::fetchPendingSummaries(const std::string& username,
+                                                                      int64_t sinceId) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  Stmt s(db_,
+        "SELECT m.id, m.sender_username, m.group_id, g.name FROM mailbox m "
+        "JOIN users u ON m.recipient_id = u.id LEFT JOIN groups g ON g.id = m.group_id "
+        "WHERE u.username = ? AND m.id > ? ORDER BY m.id ASC;");
+  bindText(s, 1, username);
+  sqlite3_bind_int64(s, 2, sinceId);
+
+  std::vector<PendingSummary> out;
+  while (sqlite3_step(s) == SQLITE_ROW) {
+    out.push_back({sqlite3_column_int64(s, 0), columnText(s, 1), columnText(s, 2),
+                   columnText(s, 3)});
+  }
+  return out;
+}
+
+void Database::addWatchToken(const std::string& username, const Bytes& tokenHash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  // REPLACE le da un id nuevo: el token usado mas recientemente es el ultimo.
+  Stmt add(db_, "INSERT OR REPLACE INTO watch_tokens (username, token_hash) VALUES (?, ?);");
+  bindText(add, 1, username);
+  bindBlob(add, 2, tokenHash);
+  if (sqlite3_step(add) != SQLITE_DONE) {
+    throw std::runtime_error(std::string("addWatchToken fallo: ") + sqlite3_errmsg(db_));
+  }
+
+  Stmt trim(db_,
+            "DELETE FROM watch_tokens WHERE username = ?1 AND id NOT IN "
+            "(SELECT id FROM watch_tokens WHERE username = ?1 ORDER BY id DESC LIMIT ?2);");
+  bindText(trim, 1, username);
+  sqlite3_bind_int(trim, 2, kMaxWatchTokens);
+  if (sqlite3_step(trim) != SQLITE_DONE) {
+    throw std::runtime_error(std::string("addWatchToken fallo: ") + sqlite3_errmsg(db_));
+  }
+}
+
+void Database::removeWatchToken(const std::string& username, const Bytes& tokenHash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  Stmt s(db_, "DELETE FROM watch_tokens WHERE username = ? AND token_hash = ?;");
+  bindText(s, 1, username);
+  bindBlob(s, 2, tokenHash);
+  if (sqlite3_step(s) != SQLITE_DONE) {
+    throw std::runtime_error(std::string("removeWatchToken fallo: ") + sqlite3_errmsg(db_));
+  }
+}
+
+bool Database::isWatchToken(const std::string& username, const Bytes& tokenHash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+
+  Stmt s(db_, "SELECT 1 FROM watch_tokens WHERE username = ? AND token_hash = ?;");
+  bindText(s, 1, username);
+  bindBlob(s, 2, tokenHash);
+  return sqlite3_step(s) == SQLITE_ROW;
 }
 
 std::string Database::createGroup(const std::string& name, const std::string& adminUsername) {

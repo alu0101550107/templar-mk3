@@ -146,3 +146,15 @@ auto f = p.next();  // f->type == MsgType::Login
 Reader r(f->payload);
 std::cout << r.str() << " " << r.u32();  // "hola 42"
 ```
+
+## Conexion de un vigilante (avisos del movil)
+
+Ademas de la conexion normal, un movil abre otra que nunca hace `Login`: manda
+`Watch` con el token que registro antes con `SetWatch`. El servidor contesta
+`WatchOk` (o `WatchErr` si no lo reconoce), un `WatchEvent` por cada mensaje o
+invitacion pendiente con id mayor que los que ya conoce, y despues uno por cada
+novedad. Esa sesion no cuenta como iniciada, asi que cualquier otra operacion se
+rechaza. Tiene que mandar un `Ping` de vez en cuando: a los 40 minutos de
+silencio se cierra.
+
+El servidor guarda solo el hash del token, y como mucho 5 por usuario.

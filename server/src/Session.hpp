@@ -50,6 +50,17 @@ class Session : public std::enable_shared_from_this<Session> {
   const std::string& username() const { return username_; }
   bool isLoggedIn() const { return !username_.empty(); }
 
+  // Conexion de un vigilante (MsgType::Watch): solo recibe WatchEvent. No
+  // cuenta como login, asi que el resto de operaciones la siguen rechazando.
+  void setWatching(std::string username) {
+    watchedUser_ = std::move(username);
+    touchWatch();
+  }
+  const std::string& watchedUser() const { return watchedUser_; }
+  bool isWatching() const { return !watchedUser_.empty(); }
+  // Ha dado senales de vida: vuelve a empezar kWatchIdleTimeout.
+  void touchWatch() { preAuthTimer_.expires_after(kWatchIdleTimeout); }
+
   // Direccion IP del peer, leida en listener() al aceptar -- se usa para el
   // limite de intentos de login y para devolver la plaza en el recuento de
   // conexiones por IP. No se vuelve a leer del socket a proposito: si el
@@ -70,6 +81,10 @@ class Session : public std::enable_shared_from_this<Session> {
   // (onDisconnect, etc.) se dispara igual que cualquier desconexion.
   static constexpr std::chrono::seconds kPreAuthTimeout{20};
   boost::asio::awaitable<void> watchPreAuthTimeout();
+
+  // Los moviles cambian de red sin despedirse: sin esto, cada cambio dejaria
+  // una conexion muerta. El vigilante manda un Ping cada pocos minutos.
+  static constexpr std::chrono::minutes kWatchIdleTimeout{40};
 
   // Arranca el siguiente envio de la cola si no hay ya uno en curso. Boost.Asio
   // prohibe tener mas de un async_write() en vuelo a la vez sobre el mismo
@@ -106,6 +121,7 @@ class Session : public std::enable_shared_from_this<Session> {
   Router& router_;
   templar::proto::FrameParser parser_;
   std::string username_;
+  std::string watchedUser_;
   std::string remoteAddress_;
   std::deque<std::shared_ptr<templar::proto::Bytes>> writeQueue_;
   size_t queuedBytes_ = 0;

@@ -58,6 +58,9 @@ reconexion) tambien necesitan servidor. El segundo se compila con
 ./build/phone/templar_phone_smoke 19999
 ```
 
+El vigilante de avisos del movil (`Watcher.java`) solo se puede probar entero en
+un movil: iniciar sesion, quitar la app de recientes y mandarle un mensaje.
+
 ### 3. GUI real: los mismos widgets que usaria una persona
 
 `client/tests/gui_smoke.cpp`, `client/tests/group_smoke.cpp`,

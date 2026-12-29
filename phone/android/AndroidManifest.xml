@@ -40,6 +40,8 @@ Qt con Android: no tocar sin comprobar contra una version nueva de Qt.
          quita CPU al proceso con la pantalla apagada, aunque el foreground
          service ya lo eximia de que lo maten. -->
     <uses-permission android:name="android.permission.WAKE_LOCK" />
+    <!-- Para BootReceiver: los avisos vuelven solos al reiniciar el movil. -->
+    <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" />
     <supports-screens
         android:anyDensity="true"
         android:largeScreens="true"
@@ -85,6 +87,15 @@ Qt con Android: no tocar sin comprobar contra una version nueva de Qt.
             android:name="com.templar.phone.ConnectionService"
             android:foregroundServiceType="remoteMessaging"
             android:exported="false" />
+
+        <receiver
+            android:name="com.templar.phone.BootReceiver"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.intent.action.BOOT_COMPLETED" />
+                <action android:name="android.intent.action.MY_PACKAGE_REPLACED" />
+            </intent-filter>
+        </receiver>
 
         <provider
             android:name="androidx.core.content.FileProvider"

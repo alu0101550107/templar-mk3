@@ -248,12 +248,15 @@ Page {
     // nuestros controles (fondo transparente en reposo) no tapan por si solos.
     footer: Rectangle {
         color: theme.background
-        implicitHeight: footerColumn.implicitHeight + 16
+        readonly property real safeBottom: page.ApplicationWindow.window
+                                           ? page.ApplicationWindow.window.safeBottom : 0
+        implicitHeight: footerColumn.implicitHeight + 16 + safeBottom
 
         ColumnLayout {
             id: footerColumn
             anchors.fill: parent
             anchors.margins: 8
+            anchors.bottomMargin: 8 + parent.safeBottom
             spacing: 4
 
             RowLayout {

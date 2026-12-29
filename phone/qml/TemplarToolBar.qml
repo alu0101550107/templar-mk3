@@ -7,6 +7,8 @@ import QtQuick.Controls
 ToolBar {
     id: control
     font.family: theme.fontFamily
+    // El fondo llega hasta arriba; el contenido empieza bajo la barra de estado.
+    topPadding: ApplicationWindow.window ? ApplicationWindow.window.safeTop : 0
 
     background: Rectangle {
         color: theme.background

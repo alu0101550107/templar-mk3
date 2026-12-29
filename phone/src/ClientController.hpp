@@ -54,6 +54,9 @@ class ClientController : public QObject {
   // Conectando, registrando o iniciando sesion.
   Q_PROPERTY(bool busy READ isBusy NOTIFY busyChanged)
   Q_PROPERTY(bool loggedIn READ isLoggedIn NOTIFY loggedInChanged)
+  // Avisar de mensajes nuevos con la app cerrada (solo Android).
+  Q_PROPERTY(bool backgroundAlerts READ backgroundAlerts WRITE setBackgroundAlerts NOTIFY
+                 backgroundAlertsChanged)
   Q_PROPERTY(QString statusText READ statusText NOTIFY statusTextChanged)
   Q_PROPERTY(QString errorText READ errorText NOTIFY errorTextChanged)
   Q_PROPERTY(QString username READ username NOTIFY usernameChanged)
@@ -102,6 +105,8 @@ class ClientController : public QObject {
   bool isLoggedIn() const { return loggedIn_; }
   bool isOnline() const { return online_; }
   bool isBusy() const { return busy_; }
+  bool backgroundAlerts() const;
+  void setBackgroundAlerts(bool value);
   QString statusText() const { return statusText_; }
   QString errorText() const { return errorText_; }
   QString username() const { return QString::fromStdString(myUsername_); }
@@ -301,6 +306,7 @@ class ClientController : public QObject {
   void loginSucceeded();
   void onlineChanged();
   void busyChanged();
+  void backgroundAlertsChanged();
   // El servidor presenta un certificado autofirmado sin confirmar (changed =
   // distinto del recordado). No se conecta hasta acceptCertificate().
   void certificatePrompt(const QString& server, const QString& fingerprint, bool changed);
@@ -466,7 +472,7 @@ class ClientController : public QObject {
   // trayIcon_ en el escritorio. No hay QSystemTrayIcon en
   // Android, asi que esto llama via JNI a NotificationHelper.java (ver
   // phone/android/src/com/templar/phone/NotificationHelper.java); en
-  // cualquier otra plataforma showSystemNotification() no hace nada. ---
+  // cualquier otra plataforma no hacen nada. ---
 
   // Crea el canal de notificaciones y pide el permiso POST_NOTIFICATIONS
   // (obligatorio desde Android 13) -- se llama una vez, al arrancar.
@@ -476,13 +482,24 @@ class ClientController : public QObject {
   // El chat esta abierto Y la app delante: ni se avisa ni cuenta como no leido.
   bool isBeingRead(const QString& conversationKey) const;
 
-  // Contenido siempre generico a proposito (title = quien manda, text =
-  // "Nuevo mensaje"/"Enviando un archivo", NUNCA el texto real) -- mismo
-  // criterio de privacidad que trayIcon_->showMessage() en el escritorio,
-  // por si la notificacion queda visible en la pantalla de bloqueo.
-  void showSystemNotification(const QString& title, const QString& text);
+  // Pide un aviso para el mensaje `mailboxId`. Se llama siempre, tambien con el
+  // chat delante: NotificationHelper.java decide si toca enseñarlo y evita
+  // repetir los que ya haya mostrado el vigilante. Nunca lleva el texto.
+  void notifyMessage(quint32 mailboxId, const std::string& conversationKey,
+                     const QString& title, const std::string& sender);
+  // Le dice a Android que chat esta abierto, y retira su aviso.
+  void publishOpenConversation();
 
-  // Arranca/para ConnectionService (foreground service vacio, ver
+  // --- Avisos con la app cerrada (Watcher.java) ---
+  // Registra en el servidor el token del vigilante; al confirmarlo
+  // (SetWatchOk) se pone en marcha.
+  void registerWatch();
+  void unregisterWatch();
+  // Abre el chat del aviso que se haya pulsado, en cuanto exista en la lista.
+  void openRequestedConversation();
+  QString requestedConversation_;
+
+  // Arranca/para ConnectionService (foreground service, ver
   // phone/android/src/com/templar/phone/ConnectionService.java) -- sin
   // esto Android corta la red de la app pocos segundos despues de
   // minimizarla, matando el socket de NetworkManager aunque el proceso

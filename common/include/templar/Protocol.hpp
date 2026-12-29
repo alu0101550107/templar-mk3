@@ -159,6 +159,32 @@ enum class MsgType : uint8_t {
   // Servidor -> cliente: str username (el mismo que se pregunto, para que el
   // cliente sepa a que consulta responde), u8 exists (1/0).
   LookupUserResult = 43,
+
+  // --- Avisos con la app cerrada ---
+  // Un movil no puede tener la app entera viva todo el dia, y guardar la
+  // contraseña para que otro proceso entre por ella seria peor. En su lugar la
+  // app registra un token aleatorio que SOLO sirve para saber que hay mensajes
+  // pendientes y de quien: con el no se leen, ni se envian, ni se confirman.
+
+  // Cliente -> servidor (con sesion iniciada): u8 enable, blob token (32 bytes).
+  SetWatch = 44,
+  // Servidor -> cliente: u8 enable.
+  SetWatchOk = 45,
+  // Vigilante -> servidor, en una conexion propia sin login: str username,
+  // blob token, u64 sinceMessage, u64 sinceInvite (ultimos ids ya avisados).
+  Watch = 46,
+  // Servidor -> vigilante. Tras WatchOk llega un WatchEvent por cada cosa
+  // pendiente, y despues uno por cada cosa nueva.
+  WatchOk = 47,
+  WatchErr = 48,
+  // En los dos sentidos vacio. Lo manda el cliente; sin el, el servidor corta
+  // al vigilante pasado un rato (ver Session::kWatchIdleTimeout).
+  Ping = 49,
+  Pong = 50,
+  // u8 kind (0 mensaje, 1 mensaje de grupo, 2 invitacion), u64 id, str
+  // conversationKey (usuario o groupId), str title (nombre a mostrar), str
+  // sender. Los ids de mensaje son los mismos mailboxId de DeliverMsg.
+  WatchEvent = 51,
 };
 
 // Cota de seguridad: ningún mensaje legítimo del protocolo debería acercarse
