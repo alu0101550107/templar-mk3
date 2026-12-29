@@ -11,7 +11,11 @@ import QtQuick.Layouts
 Dialog {
     id: dialog
     modal: true
-    anchors.centerIn: parent
+    parent: Overlay.overlay
+    x: parent ? (parent.width - width) / 2 : 0
+    // Centrado en lo que deja libre el teclado.
+    y: parent ? Math.max(ApplicationWindow.window ? ApplicationWindow.window.safeTop : 0,
+                         (parent.height - height - (ApplicationWindow.window ? ApplicationWindow.window.safeBottom : 0)) / 2) : 0
     width: Math.min(parent ? parent.width - 32 : 320, 420)
 
     background: Rectangle {

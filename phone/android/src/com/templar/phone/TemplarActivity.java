@@ -24,6 +24,27 @@ public class TemplarActivity extends org.qtproject.qt.android.bindings.QtActivit
         if (savedInstanceState == null) takeConversation(getIntent());
         super.onCreate(savedInstanceState);
         drawBehindSystemBars();
+        makeRoomForKeyboard();
+    }
+
+    // El teclado se cuenta como margen inferior de la ventana: Qt lo recibe en
+    // SafeArea y cada pantalla aparta lo suyo (safeBottom en Main.qml), sin que la
+    // barra de arriba se mueva. Va con adjustResize en el manifiesto: sin eso, Qt
+    // pide a Android que desplace la ventana entera. Encoger la vista no sirve, Qt
+    // mantiene su ventana a pantalla completa.
+    private void makeRoomForKeyboard() {
+        androidx.core.view.ViewCompat.setOnApplyWindowInsetsListener(
+                findViewById(android.R.id.content), (view, insets) -> {
+            int system = androidx.core.view.WindowInsetsCompat.Type.systemBars();
+            int keyboard = insets.getInsets(
+                    androidx.core.view.WindowInsetsCompat.Type.ime()).bottom;
+            androidx.core.graphics.Insets bars = insets.getInsets(system);
+            if (keyboard <= bars.bottom) return insets;
+            return new androidx.core.view.WindowInsetsCompat.Builder(insets)
+                    .setInsets(system, androidx.core.graphics.Insets.of(
+                            bars.left, bars.top, bars.right, keyboard))
+                    .build();
+        });
     }
 
     // La app pinta tambien detras de las barras del sistema (ver Main.qml). Qt lo

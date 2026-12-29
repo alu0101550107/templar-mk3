@@ -155,7 +155,8 @@ Page {
         // comporta como un desplegable, igual que en el escritorio (ahi se
         // posiciona justo encima de emojiButton_).
         x: (page.width - width) / 2
-        y: page.height - height - composer.height - 24
+        y: parent.height - height - composer.height - 24
+           - (page.ApplicationWindow.window ? page.ApplicationWindow.window.safeBottom : 0)
         onEmojiSelected: function (emoji) { messageField.insert(messageField.cursorPosition, emoji) }
     }
 
@@ -578,10 +579,12 @@ Page {
                 text: "+"
                 font.pixelSize: 22
                 Layout.alignment: Qt.AlignBottom
-                onClicked: attachMenu.popup(this, 0, -attachMenu.implicitHeight)
+                onClicked: attachMenu.open()
 
                 TemplarMenu {
                     id: attachMenu
+                    // Pegado al boton, que baja al cerrarse el teclado.
+                    y: -height
                     Action {
                         text: qsTr("Emoji")
                         onTriggered: emojiPicker.open()
