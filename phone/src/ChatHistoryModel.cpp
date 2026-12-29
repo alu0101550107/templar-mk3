@@ -20,13 +20,17 @@ QString styledFragment(const QString& plain) {
   return out;
 }
 
-QString styledBody(const QString& text) {
-  // Solo http(s) escrito tal cual: lo que se ve es exactamente lo que se abre.
+// Solo http(s) escrito tal cual: lo que se ve es exactamente lo que se abre.
+const QRegularExpression& urlPattern() {
   static const QRegularExpression url("https?://[^\\s<>\"']*[^\\s<>\"'.,;:!?)\\]]",
                                       QRegularExpression::CaseInsensitiveOption);
+  return url;
+}
+
+QString styledBody(const QString& text) {
   QString out;
   qsizetype last = 0;
-  for (auto it = url.globalMatch(text); it.hasNext();) {
+  for (auto it = urlPattern().globalMatch(text); it.hasNext();) {
     const QRegularExpressionMatch m = it.next();
     out += styledFragment(text.mid(last, m.capturedStart() - last));
     const QString escaped = m.captured().toHtmlEscaped();
@@ -128,6 +132,12 @@ void ChatHistoryModel::append(const ChatLine& line) {
   beginInsertRows(QModelIndex(), row, row);
   lines_.push_back(line);
   endInsertRows();
+}
+
+QStringList ChatHistoryModel::urlsIn(const QString& text) {
+  QStringList out;
+  for (auto it = urlPattern().globalMatch(text); it.hasNext();) out << it.next().captured();
+  return out;
 }
 
 QVariantList ChatHistoryModel::findMatches(const QString& query) const {

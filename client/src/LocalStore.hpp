@@ -72,6 +72,25 @@ struct PendingBlobDownloadRecord {
   Bytes fileHeader;
 };
 
+// Un archivo enviado o recibido en una conversacion. A diferencia de
+// PendingBlobDownloadRecord no se borra al descargarlo: es lo que lista la
+// ficha del chat (Multimedia y Documentos).
+struct AttachmentRecord {
+  int64_t id = 0;
+  std::string conversationKey;
+  bool own = false;
+  std::string who;
+  std::string filename;
+  uint64_t fileSize = 0;
+  int64_t createdAt = 0;
+  // Vacios si nunca salio de este dispositivo (chat con uno mismo).
+  std::string blobId;
+  Bytes fileKey;
+  Bytes fileHeader;
+  // Ruta o content:// de la copia local; vacio si no esta en el dispositivo.
+  std::string localRef;
+};
+
 // Almacen local cifrado: identidad, sesiones de Double Ratchet establecidas
 // e historial de conversaciones -- todo lo que antes solo vivia en RAM y se
 // perdia al cerrar el cliente.
@@ -141,6 +160,19 @@ class LocalStore {
   void deletePendingBlobDownload(const std::string& blobId);
   std::vector<PendingBlobDownloadRecord> loadPendingBlobDownloads();
 
+  // --- Adjuntos de cada conversacion ---
+  // Devuelve el id de la fila, o 0 si ese blob ya estaba registrado (gana el
+  // primero: nadie puede cambiar despues la clave o el nombre de un archivo).
+  int64_t addAttachment(const AttachmentRecord& rec);
+  std::vector<AttachmentRecord> loadAttachments(const std::string& conversationKey);
+  std::optional<AttachmentRecord> attachment(int64_t id);
+  std::optional<AttachmentRecord> attachmentByBlob(const std::string& blobId);
+  void setAttachmentLocalRef(int64_t id, const std::string& localRef);
+  // Miniaturas, cada una en su archivo y cifrada con la misma clave: dentro de
+  // la base de datos habria que volver a cifrarlas todas con cada mensaje.
+  void saveThumbnail(int64_t id, const Bytes& image);
+  Bytes loadThumbnail(int64_t id) const;  // vacio si no hay
+
   // --- Contadores de "no leido" por conversacion ---
   // Persistentes a proposito: si llega un mensaje mientras esa conversacion
   // no esta abierta y cierras la app sin haberla mirado, el contador sigue
@@ -179,6 +211,7 @@ class LocalStore {
   std::optional<Bytes> takeOneTimePrekeySecret(const Bytes& publicKey);
 
  private:
+  std::string thumbnailDir() const { return filePath_ + ".mini"; }
   void ensureSchema();
   void migrateSchema();
   void deriveKey(const std::string& password);

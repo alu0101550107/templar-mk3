@@ -141,6 +141,7 @@ qt6_add_qml_module(templar_phone
     qml/TemplarScanlines.qml
     qml/ConfirmDialog.qml
     qml/MessageDelegate.qml
+    qml/ChatInfoPage.qml
   RESOURCES
     # Copias propias de los assets del escritorio (client/resources/): cada
     # modulo QML gestiona sus propios recursos, no hay una forma limpia de

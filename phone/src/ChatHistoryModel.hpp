@@ -2,6 +2,7 @@
 
 #include <QAbstractListModel>
 #include <QString>
+#include <QStringList>
 #include <QVariantList>
 #include <vector>
 
@@ -90,6 +91,9 @@ class ChatHistoryModel : public QAbstractListModel {
   // a linea desde QML (QAbstractListModel no da acceso conveniente a
   // datos por fila fuera de un delegate).
   Q_INVOKABLE QVariantList findMatches(const QString& query) const;
+
+  // Direcciones http(s) de un texto: las mismas que BodyRole hace pulsables.
+  static QStringList urlsIn(const QString& text);
 
  private:
   std::vector<ChatLine> lines_;

@@ -97,8 +97,10 @@ public class MediaStoreHelper {
     // incompleta salvo que el blob no exista en absoluto en el servidor).
     // keep=false: la fila se borra entera (blob no encontrado en el
     // servidor, o el descriptor no llego a abrirse bien).
-    public static void finishPending(Context context, boolean keep) {
-        if (pendingUri == null) return;
+    // Devuelve el content:// de lo guardado, para poder reabrirlo desde la
+    // ficha del chat; "" si no se conserva.
+    public static String finishPending(Context context, boolean keep) {
+        if (pendingUri == null) return "";
         Uri uri = pendingUri;
         pendingUri = null;
         try {
@@ -115,5 +117,6 @@ public class MediaStoreHelper {
             // queda una fila IS_PENDING=1 huerfana (invisible para el resto
             // de apps), no un archivo roto visible en Galeria/Descargas.
         }
+        return keep ? uri.toString() : "";
     }
 }

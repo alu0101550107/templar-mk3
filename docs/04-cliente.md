@@ -124,6 +124,19 @@ Asi, transferir un archivo reusa exactamente el mismo canal cifrado que un
 mensaje de texto -- para el Double Ratchet y para el servidor, un
 `FileChunk` es indistinguible de cualquier otro blob cifrado.
 
+## Ficha del chat (solo movil)
+
+`phone/qml/ChatInfoPage.qml`, al tocar el nombre en la cabecera de un chat:
+enlaces, multimedia y documentos compartidos. Los enlaces salen del historial
+(`ClientController::chatLinks`); los archivos, de la tabla `attachments` de
+`LocalStore`, que apunta tanto lo enviado como lo recibido junto con su clave.
+Asi se pueden volver a bajar mientras el servidor conserve el blob (30 dias), y
+`local_ref` dice donde esta la copia ya descargada.
+
+Las miniaturas van en `<almacen>.tdb.mini/`, una por archivo y cifradas con la
+misma clave que el almacen. Solo se generan de fotos que ya estan en el
+dispositivo: no se descarga nada sin pulsarlo.
+
 ## LocalStore: SQLite en memoria, cifrado a disco
 
 `client/src/LocalStore.hpp`/`.cpp`. Esta es la pieza que hace que cerrar la

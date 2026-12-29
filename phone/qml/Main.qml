@@ -108,6 +108,7 @@ ApplicationWindow {
     }
 
     function openConversation(key, name, isGroup) {
+        while (stackView.depth > 3) stackView.pop(StackView.Immediate)  // ficha del chat
         if (stackView.currentItem && stackView.currentItem.peerKey === key) return
         while (stackView.depth > 2) stackView.pop(StackView.Immediate)
         stackView.push("ChatPage.qml", { peerName: name, peerKey: key, isGroup: isGroup })
@@ -141,7 +142,8 @@ ApplicationWindow {
             window.openConversation(key, name, isGroup)
         }
         function onRemovedFromGroup(key) {
-            if (stackView.depth > 2 && stackView.currentItem.peerKey === key) stackView.pop()
+            if (stackView.depth < 3 || stackView.currentItem.peerKey !== key) return
+            while (stackView.depth > 2) stackView.pop(StackView.Immediate)
         }
         function onCertificatePrompt(server, fingerprint, changed) {
             certificateDialog.server = server

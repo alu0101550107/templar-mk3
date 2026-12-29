@@ -202,6 +202,13 @@ Page {
         }
     }
 
+    function openInfo() {
+        messageField.focus = false  // que no se quede el teclado abierto
+        page.StackView.view.push("ChatInfoPage.qml", {
+            peerName: page.peerName, peerKey: page.peerKey, isGroup: page.isGroup
+        })
+    }
+
     function replyTo(who, text) {
         controller.startReply(who, page.truncatedForQuote(text))
         messageField.forceActiveFocus()
@@ -225,6 +232,15 @@ Page {
                 Layout.fillWidth: true
                 Layout.leftMargin: 4
                 spacing: 0
+                opacity: infoTap.pressed ? 0.5 : 1
+
+                // Tocar el nombre abre la ficha del chat.
+                TapHandler {
+                    id: infoTap
+                    enabled: page.peerKey !== ""
+                    margin: 8
+                    onTapped: page.openInfo()
+                }
 
                 Label {
                     text: page.title

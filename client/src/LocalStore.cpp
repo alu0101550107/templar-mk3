@@ -159,7 +159,21 @@ void LocalStore::ensureSchema() {
       "  file_size INTEGER NOT NULL,"
       "  file_key BLOB NOT NULL,"
       "  file_header BLOB NOT NULL"
-      ");";
+      ");"
+      "CREATE TABLE IF NOT EXISTS attachments ("
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "  conversation_key TEXT NOT NULL,"
+      "  own INTEGER NOT NULL,"
+      "  who TEXT NOT NULL,"
+      "  filename TEXT NOT NULL,"
+      "  file_size INTEGER NOT NULL,"
+      "  created_at INTEGER NOT NULL,"
+      "  blob_id TEXT UNIQUE,"  // NULL = nunca se subio
+      "  file_key BLOB NOT NULL,"
+      "  file_header BLOB NOT NULL,"
+      "  local_ref TEXT NOT NULL DEFAULT ''"
+      ");"
+      "CREATE INDEX IF NOT EXISTS idx_attachments_conv ON attachments(conversation_key, id);";
 
   char* errMsg = nullptr;
   if (sqlite3_exec(db_, sql, nullptr, nullptr, &errMsg) != SQLITE_OK) {
@@ -356,6 +370,7 @@ UnlockResult LocalStore::unlockCurrentFile(const std::string& password) {
 UnlockResult LocalStore::resetAndUnlock(const std::string& username, const std::string& password) {
   lock();
   QFile::remove(QString::fromStdString(filePathFor(username)));
+  QDir(QString::fromStdString(filePathFor(username) + ".mini")).removeRecursively();
   return unlock(username, password);
 }
 
@@ -564,6 +579,130 @@ std::vector<PendingBlobDownloadRecord> LocalStore::loadPendingBlobDownloads() {
     rec.fileKey = columnBlob(s, 5);
     rec.fileHeader = columnBlob(s, 6);
     out.push_back(std::move(rec));
+  }
+  return out;
+}
+
+namespace {
+constexpr const char* kAttachmentColumns =
+    "SELECT id, conversation_key, own, who, filename, file_size, created_at, "
+    "COALESCE(blob_id, ''), file_key, file_header, local_ref FROM attachments ";
+
+AttachmentRecord readAttachment(sqlite3_stmt* s) {
+  AttachmentRecord rec;
+  rec.id = sqlite3_column_int64(s, 0);
+  rec.conversationKey = columnText(s, 1);
+  rec.own = sqlite3_column_int(s, 2) != 0;
+  rec.who = columnText(s, 3);
+  rec.filename = columnText(s, 4);
+  rec.fileSize = static_cast<uint64_t>(sqlite3_column_int64(s, 5));
+  rec.createdAt = sqlite3_column_int64(s, 6);
+  rec.blobId = columnText(s, 7);
+  rec.fileKey = columnBlob(s, 8);
+  rec.fileHeader = columnBlob(s, 9);
+  rec.localRef = columnText(s, 10);
+  return rec;
+}
+}  // namespace
+
+int64_t LocalStore::addAttachment(const AttachmentRecord& rec) {
+  Stmt s(db_,
+         "INSERT OR IGNORE INTO attachments (conversation_key, own, who, filename, file_size, "
+         "created_at, blob_id, file_key, file_header, local_ref) "
+         "VALUES (?, ?, ?, ?, ?, ?, NULLIF(?, ''), ?, ?, ?);");
+  bindText(s, 1, rec.conversationKey);
+  sqlite3_bind_int(s, 2, rec.own ? 1 : 0);
+  bindText(s, 3, rec.who);
+  bindText(s, 4, rec.filename);
+  sqlite3_bind_int64(s, 5, static_cast<int64_t>(rec.fileSize));
+  sqlite3_bind_int64(s, 6,
+                     rec.createdAt != 0 ? rec.createdAt : static_cast<int64_t>(std::time(nullptr)));
+  bindText(s, 7, rec.blobId);
+  bindBlob(s, 8, rec.fileKey.data(), rec.fileKey.size());
+  bindBlob(s, 9, rec.fileHeader.data(), rec.fileHeader.size());
+  bindText(s, 10, rec.localRef);
+  if (sqlite3_step(s) != SQLITE_DONE) {
+    throw std::runtime_error(std::string("LocalStore: addAttachment fallo: ") +
+                             sqlite3_errmsg(db_));
+  }
+  if (sqlite3_changes(db_) == 0) return 0;
+  const int64_t id = sqlite3_last_insert_rowid(db_);
+  persistToDisk();
+  return id;
+}
+
+std::vector<AttachmentRecord> LocalStore::loadAttachments(const std::string& conversationKey) {
+  const std::string sql =
+      std::string(kAttachmentColumns) + "WHERE conversation_key = ? ORDER BY id DESC;";
+  Stmt s(db_, sql.c_str());
+  bindText(s, 1, conversationKey);
+  std::vector<AttachmentRecord> out;
+  while (sqlite3_step(s) == SQLITE_ROW) out.push_back(readAttachment(s));
+  return out;
+}
+
+std::optional<AttachmentRecord> LocalStore::attachment(int64_t id) {
+  const std::string sql = std::string(kAttachmentColumns) + "WHERE id = ?;";
+  Stmt s(db_, sql.c_str());
+  sqlite3_bind_int64(s, 1, id);
+  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
+  return readAttachment(s);
+}
+
+std::optional<AttachmentRecord> LocalStore::attachmentByBlob(const std::string& blobId) {
+  const std::string sql = std::string(kAttachmentColumns) + "WHERE blob_id = ?;";
+  Stmt s(db_, sql.c_str());
+  bindText(s, 1, blobId);
+  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
+  return readAttachment(s);
+}
+
+void LocalStore::setAttachmentLocalRef(int64_t id, const std::string& localRef) {
+  Stmt s(db_, "UPDATE attachments SET local_ref = ? WHERE id = ?;");
+  bindText(s, 1, localRef);
+  sqlite3_bind_int64(s, 2, id);
+  if (sqlite3_step(s) != SQLITE_DONE) {
+    throw std::runtime_error(std::string("LocalStore: setAttachmentLocalRef fallo: ") +
+                             sqlite3_errmsg(db_));
+  }
+  persistToDisk();
+}
+
+void LocalStore::saveThumbnail(int64_t id, const Bytes& image) {
+  if (!db_ || image.empty()) return;
+  const QString dir = QString::fromStdString(thumbnailDir());
+  QDir().mkpath(dir);
+  // nonce || cifrado, con el id como dato autenticado: no se pueden permutar.
+  Bytes out(crypto_aead_xchacha20poly1305_IETF_NPUBBYTES + image.size() +
+            crypto_aead_xchacha20poly1305_IETF_ABYTES);
+  randombytes_buf(out.data(), crypto_aead_xchacha20poly1305_IETF_NPUBBYTES);
+  const std::string ad = std::to_string(id);
+  crypto_aead_xchacha20poly1305_ietf_encrypt(
+      out.data() + crypto_aead_xchacha20poly1305_IETF_NPUBBYTES, nullptr, image.data(),
+      image.size(), reinterpret_cast<const unsigned char*>(ad.data()), ad.size(), nullptr,
+      out.data(), key_.data());
+  QSaveFile file(dir + "/" + QString::number(id));
+  if (!file.open(QIODevice::WriteOnly)) return;  // sin miniatura se ve el nombre
+  file.write(reinterpret_cast<const char*>(out.data()), static_cast<qint64>(out.size()));
+  file.commit();
+}
+
+Bytes LocalStore::loadThumbnail(int64_t id) const {
+  if (!db_) return {};
+  QFile file(QString::fromStdString(thumbnailDir()) + "/" + QString::number(id));
+  if (!file.open(QIODevice::ReadOnly)) return {};
+  const QByteArray raw = file.readAll();
+  constexpr qsizetype kNonce = crypto_aead_xchacha20poly1305_IETF_NPUBBYTES;
+  constexpr qsizetype kTag = crypto_aead_xchacha20poly1305_IETF_ABYTES;
+  if (raw.size() <= kNonce + kTag) return {};
+  const auto* data = reinterpret_cast<const unsigned char*>(raw.constData());
+  const std::string ad = std::to_string(id);
+  Bytes out(static_cast<size_t>(raw.size() - kNonce - kTag));
+  if (crypto_aead_xchacha20poly1305_ietf_decrypt(
+          out.data(), nullptr, nullptr, data + kNonce,
+          static_cast<unsigned long long>(raw.size() - kNonce),
+          reinterpret_cast<const unsigned char*>(ad.data()), ad.size(), data, key_.data()) != 0) {
+    return {};
   }
   return out;
 }

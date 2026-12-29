@@ -253,9 +253,9 @@ class ClientController : public QObject {
 
   // Se llama al pulsar el enlace "Descargar" de un mensaje FileBlobPointer
   // en ChatPage.qml (ver ChatHistoryModel::RawHtmlRole). No hace nada si
-  // blobId no esta en pendingBlobDownloads_ -- p.ej. si la app se
+  // blobId no esta en la tabla de adjuntos -- p.ej. si la app se
   // reinicio desde que llego el puntero (la clave solo vive en memoria a
-  // proposito, ver el comentario junto a pendingBlobDownloads_).
+  // proposito, ver el comentario junto a LocalStore::attachmentByBlob).
   Q_INVOKABLE void startBlobDownload(const QString& blobId);
 
   // Se llama al pulsar un enlace de un archivo adjuntado en el chat
@@ -293,7 +293,18 @@ class ClientController : public QObject {
   // se reconoce el fabricante o su pantalla no esta donde se esperaba.
   Q_INVOKABLE void openManufacturerBatterySettings();
 
+  // --- Ficha del chat (ChatInfoPage.qml) ---
+  // Lo mas reciente primero. links: {url, who, own, timestamp}.
+  Q_INVOKABLE QVariantList chatLinks(const QString& key) const;
+  // {id, name, ext, size, who, own, timestamp, media, local}.
+  Q_INVOKABLE QVariantList chatAttachments(const QString& key);
+  // data:image/... o vacio si no hay miniatura.
+  Q_INVOKABLE QString attachmentThumbnail(double id) const;
+  // La abre si esta en el dispositivo y, si no, la descarga.
+  Q_INVOKABLE void openAttachment(double id);
+
  signals:
+  void attachmentsChanged(const QString& key);
   void connectedChanged();
   void loggedInChanged();
   void statusTextChanged();
@@ -388,7 +399,7 @@ class ClientController : public QObject {
   // persistText: si no esta vacio, es lo que se guarda en LocalStore EN
   // VEZ de `text` -- solo hace falta cuando text es HTML crudo
   // (rawHtml=true) cuyo enlace ya no funcionara tras un reinicio (ver
-  // pendingBlobDownloads_), para no dejar markup sin escapar en el
+  // LocalStore::attachmentByBlob), para no dejar markup sin escapar en el
   // historial recargado.
   // timestamp: 0 (por defecto) usa la hora actual -- se fija explicito solo
   // al procesar un DeliverMsg/DeliverGroupMsg, con la hora real de envio
@@ -455,6 +466,11 @@ class ClientController : public QObject {
   // funciones homonimas en MainWindow.cpp del escritorio (ver el
   // comentario de sendFile para el mecanismo). ---
   void sendBlobPointerAndFinish();
+  // Apunta el archivo en la ficha del chat, con miniatura si `image` lo es.
+  void rememberAttachment(templar::client::AttachmentRecord rec, QIODevice* image);
+  void startAttachmentDownload(const templar::client::AttachmentRecord& rec);
+  // false si la copia local ya no existe o nada sabe abrirla.
+  bool openLocalRef(const QString& ref);
   // sentAt: hora real de envio (campo sentAt de DeliverMsg/DeliverGroupMsg),
   // no la de recepcion -- ver el comentario de logChat.
   void onFileBlobPointerReceived(const std::string& originKey, const std::string& sender,
@@ -551,7 +567,8 @@ class ClientController : public QObject {
   // Descargas; keep=false borra la fila entera. Solo tiene efecto si la
   // ultima llamada a openMediaStoreFd de verdad devolvio un descriptor
   // valido -- ver ActiveBlobDownload::usesMediaStore.
-  void finalizeMediaStoreWrite(bool keep);
+  // Devuelve el content:// de lo guardado (vacio si no se conserva).
+  QString finalizeMediaStoreWrite(bool keep);
 
   // Pide a ContentUriHelper.java el nombre real (OpenableColumns.
   // DISPLAY_NAME) de un content:// que viene del selector de archivos del
@@ -642,18 +659,10 @@ class ClientController : public QObject {
   // Un puntero a archivo recibido y todavia sin descargar -- desaparece
   // de aqui en cuanto se pulsa el enlace (startBlobDownload lo mueve a
   // activeDownload_).
-  struct PendingBlobDownload {
-    std::string originKey;
-    std::string sender;
-    QString filename;
-    quint64 fileSize = 0;
-    templar::crypto::FileKey key{};
-    templar::crypto::FileHeader header{};
-  };
-  std::unordered_map<std::string, PendingBlobDownload> pendingBlobDownloads_;
 
   // La descarga en curso ahora mismo -- solo puede haber una a la vez.
   struct ActiveBlobDownload {
+    qint64 attachmentId = 0;
     std::string blobId;
     std::string originKey;
     std::string sender;

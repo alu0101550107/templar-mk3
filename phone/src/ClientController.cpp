@@ -2,13 +2,17 @@
 
 #include <sodium.h>
 
+#include <QBuffer>
 #include <QClipboard>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDir>
 #include <QFileInfo>
 #include <QGuiApplication>
+#include <QImageReader>
+#include <QLocale>
 #include <QNetworkInformation>
+#include <QPainter>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QUrl>
@@ -28,6 +32,7 @@
 namespace templar::phone {
 
 using namespace templar::proto;
+using templar::client::AttachmentRecord;
 using templar::client::DecodedPayload;
 using templar::client::LocalStore;
 using templar::client::MessagePayload;
@@ -78,6 +83,36 @@ QString uniqueDownloadPath(const QString& dir, const QString& filename) {
 // MediaStore (Galeria) o a la de Descargas -- ver openMediaStoreFd. Basta
 // con la extension: no hace falta abrir el archivo ni fiarse de nada que
 // mande el otro lado mas alla de eso.
+bool isVideoFilename(const QString& filename) {
+  static const QSet<QString> extensions{"mp4", "mkv", "webm", "mov", "avi", "3gp", "m4v"};
+  return extensions.contains(QFileInfo(filename).suffix().toLower());
+}
+
+Bytes makeThumbnail(QIODevice* source) {
+  constexpr int kSide = 256;
+  QImageReader reader(source);
+  reader.setAutoTransform(true);  // las fotos del movil vienen giradas por EXIF
+  const QSize full = reader.size();
+  if (full.isValid()) {
+    // Lado corto a kSide: se ensena recortada en cuadrado.
+    reader.setScaledSize(full.scaled(kSide, kSide, Qt::KeepAspectRatioByExpanding)
+                             .boundedTo({kSide * 4, kSide * 4}));
+  }
+  QImage image = reader.read();
+  if (image.isNull()) return {};
+  // JPEG no tiene transparencia; sin esto lo transparente sale con basura.
+  if (image.hasAlphaChannel()) {
+    QImage flat(image.size(), QImage::Format_RGB32);
+    flat.fill(Qt::black);
+    QPainter(&flat).drawImage(0, 0, image);
+    image = flat;
+  }
+  QByteArray jpeg;
+  QBuffer buffer(&jpeg);
+  if (!buffer.open(QIODevice::WriteOnly) || !image.save(&buffer, "JPEG", 75)) return {};
+  return Bytes(jpeg.begin(), jpeg.end());
+}
+
 bool isImageFilename(const QString& filename) {
   const QString ext = QFileInfo(filename).suffix().toLower();
   return ext == "jpg" || ext == "jpeg" || ext == "png" || ext == "gif" || ext == "webp" ||
@@ -314,12 +349,13 @@ int ClientController::openMediaStoreFd(bool isImage, const QString& displayName)
                                             activity.object(), jName.object<jstring>());
 }
 
-void ClientController::finalizeMediaStoreWrite(bool keep) {
+QString ClientController::finalizeMediaStoreWrite(bool keep) {
   QJniObject activity = QNativeInterface::QAndroidApplication::context();
-  if (!activity.isValid()) return;
-  QJniObject::callStaticMethod<void>("com/templar/phone/MediaStoreHelper", "finishPending",
-                                     "(Landroid/content/Context;Z)V", activity.object(),
-                                     static_cast<jboolean>(keep));
+  if (!activity.isValid()) return {};
+  return QJniObject::callStaticObjectMethod("com/templar/phone/MediaStoreHelper", "finishPending",
+                                            "(Landroid/content/Context;Z)Ljava/lang/String;",
+                                            activity.object(), static_cast<jboolean>(keep))
+      .toString();
 }
 
 QString ClientController::queryContentDisplayName(const QUrl& fileUrl) {
@@ -1093,28 +1129,38 @@ void ClientController::startSelfFileAttach(const QUrl& fileUrl) {
                 QString::fromLatin1(QUrl::toPercentEncoding(destPath)) + "'>📄 " +
                 filename.toHtmlEscaped() + " (" + sizeText + ")</a>";
   logChat(myUsername_, /*Own=*/1, username(), link, /*rawHtml=*/true);
+
+  AttachmentRecord rec;
+  rec.conversationKey = myUsername_;
+  rec.own = true;
+  rec.who = myUsername_;
+  rec.filename = filename.toStdString();
+  rec.fileSize = static_cast<uint64_t>(destInfo.size());
+  rec.localRef = destPath.toStdString();
+  QFile copy(destPath);
+  rememberAttachment(std::move(rec), copy.open(QIODevice::ReadOnly) ? &copy : nullptr);
 }
 
 void ClientController::openSelfFile(const QString& path) {
+  if (!openLocalRef(path)) setErrorText(tr("No se pudo abrir el archivo: ") + path);
+}
+
+bool ClientController::openLocalRef(const QString& ref) {
 #ifdef Q_OS_ANDROID
   QJniObject activity = QNativeInterface::QAndroidApplication::context();
-  if (!activity.isValid()) return;
+  if (!activity.isValid()) return false;
 
   // "<paquete>.qtprovider" -- misma autoridad que capturePhoto()/
   // CameraHelper.java usan para el mismo <provider> FileProvider.
   QJniObject packageName = activity.callObjectMethod("getPackageName", "()Ljava/lang/String;");
-  QString authorityStr = packageName.toString() + ".qtprovider";
-  QJniObject jAuthority = QJniObject::fromString(authorityStr);
-  QJniObject jPath = QJniObject::fromString(path);
-
-  QJniObject::callStaticMethod<void>(
+  QJniObject jAuthority = QJniObject::fromString(packageName.toString() + ".qtprovider");
+  QJniObject jRef = QJniObject::fromString(ref);
+  return QJniObject::callStaticMethod<jboolean>(
       "com/templar/phone/FileOpenHelper", "openFile",
-      "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)V", activity.object(),
-      jAuthority.object<jstring>(), jPath.object<jstring>());
+      "(Landroid/app/Activity;Ljava/lang/String;Ljava/lang/String;)Z", activity.object(),
+      jAuthority.object<jstring>(), jRef.object<jstring>());
 #else
-  if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
-    setErrorText(tr("No se pudo abrir el archivo: ") + path);
-  }
+  return QFileInfo::exists(ref) && QDesktopServices::openUrl(QUrl::fromLocalFile(ref));
 #endif
 }
 
@@ -1158,12 +1204,24 @@ void ClientController::sendBlobPointerAndFinish() {
   if (!outgoingTransfer_) return;
   OutgoingTransfer t = std::move(*outgoingTransfer_);
   outgoingTransfer_.reset();
-  t.file->close();
 
   Bytes keyBytes(t.key.begin(), t.key.end());
   Bytes headerBytes(t.encryptor->header().begin(), t.encryptor->header().end());
   Bytes pointerPayload = MessagePayload::encodeFileBlobPointer(t.blobId, t.filename.toStdString(),
                                                                 t.totalSize, keyBytes, headerBytes);
+
+  AttachmentRecord rec;
+  rec.conversationKey = t.peer;
+  rec.own = true;
+  rec.who = myUsername_;
+  rec.filename = t.filename.toStdString();
+  rec.fileSize = t.totalSize;
+  rec.blobId = t.blobId;
+  rec.fileKey = keyBytes;
+  rec.fileHeader = headerBytes;
+  t.file->seek(0);
+  rememberAttachment(std::move(rec), t.file.get());
+  t.file->close();
 
   setFileTransferStatus("");
   setFileTransferProgress(0.0);
@@ -1195,31 +1253,16 @@ void ClientController::onFileBlobPointerReceived(const std::string& originKey,
     return;
   }
 
-  PendingBlobDownload pending;
-  pending.originKey = originKey;
-  pending.sender = sender;
-  pending.filename = filename;
-  pending.fileSize = fileSize;
-  std::copy(fileKey.begin(), fileKey.end(), pending.key.begin());
-  std::copy(fileHeader.begin(), fileHeader.end(), pending.header.begin());
-  pendingBlobDownloads_[blobId] = std::move(pending);
-
-  if (localStore_.isUnlocked()) {
-    try {
-      templar::client::PendingBlobDownloadRecord rec;
-      rec.blobId = blobId;
-      rec.originKey = originKey;
-      rec.sender = sender;
-      rec.filename = filename.toStdString();
-      rec.fileSize = fileSize;
-      rec.fileKey = fileKey;
-      rec.fileHeader = fileHeader;
-      localStore_.savePendingBlobDownload(rec);
-    } catch (const std::exception&) {
-      // Un fallo persistiendo no debe romper la recepcion en vivo -- mismo
-      // criterio que logChat.
-    }
-  }
+  AttachmentRecord rec;
+  rec.conversationKey = originKey;
+  rec.who = sender;
+  rec.filename = filename.toStdString();
+  rec.fileSize = fileSize;
+  rec.createdAt = sentAt;
+  rec.blobId = blobId;
+  rec.fileKey = fileKey;
+  rec.fileHeader = fileHeader;
+  rememberAttachment(std::move(rec), nullptr);
 
   double mb = static_cast<double>(fileSize) / (1024.0 * 1024.0);
   QString sizeText = QString::number(mb, 'f', mb < 0.1 ? 3 : 1) + " MB";
@@ -1237,27 +1280,109 @@ void ClientController::onFileBlobPointerReceived(const std::string& originKey,
 }
 
 void ClientController::startBlobDownload(const QString& blobIdQ) {
-  std::string blobId = blobIdQ.toStdString();
-  auto it = pendingBlobDownloads_.find(blobId);
-  if (it == pendingBlobDownloads_.end()) {
-    setErrorText(tr("Ese enlace de descarga ya no esta disponible en esta sesion."));
+  const auto rec = localStore_.isUnlocked() ? localStore_.attachmentByBlob(blobIdQ.toStdString())
+                                            : std::nullopt;
+  if (!rec) {
+    setErrorText(tr("Ese archivo ya no esta disponible."));
     return;
   }
-  if (!requireOnline()) return;
-  if (activeDownload_) {
-    setErrorText(tr("Ya hay una descarga en curso, espera a que termine."));
-    return;
-  }
+  openAttachment(static_cast<double>(rec->id));
+}
 
-  // El puntero (con la clave) se conserva hasta que la descarga termine bien:
-  // borrarlo al empezar dejaba el archivo irrecuperable si se cortaba la
-  // conexion a medias. Ver onBlobEndReceived.
-  const PendingBlobDownload pending = it->second;
+void ClientController::rememberAttachment(AttachmentRecord rec, QIODevice* image) {
+  if (!localStore_.isUnlocked()) return;
+  const QString key = QString::fromStdString(rec.conversationKey);
+  try {
+    const int64_t id = localStore_.addAttachment(rec);
+    if (id != 0 && image && isImageFilename(QString::fromStdString(rec.filename))) {
+      localStore_.saveThumbnail(id, makeThumbnail(image));
+    }
+  } catch (const std::exception&) {
+    // Mismo criterio que logChat: no debe romper el envio ni la recepcion.
+  }
+  emit attachmentsChanged(key);
+}
+
+QVariantList ClientController::chatLinks(const QString& key) const {
+  QVariantList out;
+  const auto it = conversationHistory_.find(key.toStdString());
+  if (it == conversationHistory_.end()) return out;
+  for (auto line = it->second.rbegin(); line != it->second.rend(); ++line) {
+    if (line->kind == 0 || line->rawHtml) continue;
+    for (const QString& url : ChatHistoryModel::urlsIn(line->text)) {
+      out.append(QVariantMap{{"url", url},
+                             {"who", line->who},
+                             {"own", line->kind == 1},
+                             {"timestamp", line->timestamp}});
+    }
+  }
+  return out;
+}
+
+QVariantList ClientController::chatAttachments(const QString& key) {
+  QVariantList out;
+  if (!localStore_.isUnlocked()) return out;
+  for (const AttachmentRecord& rec : localStore_.loadAttachments(key.toStdString())) {
+    const QString name = QString::fromStdString(rec.filename);
+    out.append(QVariantMap{{"id", static_cast<double>(rec.id)},
+                           {"name", name},
+                           {"ext", QFileInfo(name).suffix().left(5).toUpper()},
+                           {"size", QLocale().formattedDataSize(static_cast<qint64>(rec.fileSize), 1,
+                                                                QLocale::DataSizeTraditionalFormat)},
+                           {"who", QString::fromStdString(rec.who)},
+                           {"own", rec.own},
+                           {"timestamp", static_cast<qint64>(rec.createdAt)},
+                           {"media", isImageFilename(name) || isVideoFilename(name)},
+                           {"local", !rec.localRef.empty()}});
+  }
+  return out;
+}
+
+QString ClientController::attachmentThumbnail(double id) const {
+  const Bytes image = localStore_.loadThumbnail(static_cast<int64_t>(id));
+  if (image.empty()) return {};
+  return "data:image/jpeg;base64," +
+         QString::fromLatin1(QByteArray(reinterpret_cast<const char*>(image.data()),
+                                        static_cast<qsizetype>(image.size()))
+                                 .toBase64());
+}
+
+void ClientController::openAttachment(double id) {
+  if (!localStore_.isUnlocked()) return;
+  auto rec = localStore_.attachment(static_cast<int64_t>(id));
+  if (!rec) return;
+  if (!rec->localRef.empty()) {
+    if (openLocalRef(QString::fromStdString(rec->localRef))) return;
+    if (rec->blobId.empty()) {
+      setErrorText(tr("No se pudo abrir el archivo: ") + QString::fromStdString(rec->filename));
+      return;
+    }
+    // Se borro del dispositivo: se vuelve a bajar.
+    localStore_.setAttachmentLocalRef(rec->id, "");
+    emit attachmentsChanged(QString::fromStdString(rec->conversationKey));
+  }
+  startAttachmentDownload(*rec);
+}
+
+void ClientController::startAttachmentDownload(const AttachmentRecord& rec) {
+  if (!requireOnline()) return;
+  if (activeDownload_ || outgoingTransfer_) {
+    setErrorText(tr("Ya hay una transferencia de archivo en curso, espera a que termine."));
+    return;
+  }
+  if (rec.fileKey.size() != templar::crypto::kFileKeyBytes ||
+      rec.fileHeader.size() != templar::crypto::kFileHeaderBytes) {
+    return;
+  }
+  templar::crypto::FileKey key{};
+  templar::crypto::FileHeader header{};
+  std::copy(rec.fileKey.begin(), rec.fileKey.end(), key.begin());
+  std::copy(rec.fileHeader.begin(), rec.fileHeader.end(), header.begin());
 
   // .fileName() descarta cualquier componente de ruta (p.ej.
   // "../../etc/passwd") -- nunca hay que confiar en el nombre que manda el
   // otro lado como una ruta real.
-  QString safeName = QFileInfo(pending.filename).fileName();
+  QString safeName = QFileInfo(QString::fromStdString(rec.filename)).fileName();
   if (safeName.isEmpty()) safeName = tr("archivo_recibido");
 
   auto file = std::make_unique<QFile>();
@@ -1294,21 +1419,22 @@ void ClientController::startBlobDownload(const QString& blobIdQ) {
   }
 
   ActiveBlobDownload active;
-  active.blobId = blobId;
-  active.originKey = pending.originKey;
-  active.sender = pending.sender;
+  active.attachmentId = rec.id;
+  active.blobId = rec.blobId;
+  active.originKey = rec.conversationKey;
+  active.sender = rec.who;
   active.filename = displayName;
-  active.totalSize = pending.fileSize;
+  active.totalSize = rec.fileSize;
   active.file = std::move(file);
   active.usesMediaStore = usesMediaStore;
-  active.decryptor = std::make_unique<templar::crypto::FileDecryptor>(pending.key, pending.header);
+  active.decryptor = std::make_unique<templar::crypto::FileDecryptor>(key, header);
   activeDownload_ = std::move(active);
 
   setFileTransferStatus(tr("Descargando: %1").arg(activeDownload_->filename));
   setFileTransferProgress(0.0);
 
   Writer w;
-  w.str(blobId);
+  w.str(rec.blobId);
   net_.sendFrame(MsgType::DownloadBlob, w.take());
 }
 
@@ -1348,8 +1474,9 @@ void ClientController::onBlobEndReceived(const std::string& blobId) {
   QString savedPath = d.file->fileName();
   d.file->close();
 
+  QString localRef = savedPath;
 #ifdef Q_OS_ANDROID
-  if (d.usesMediaStore) finalizeMediaStoreWrite(/*keep=*/true);
+  if (d.usesMediaStore) localRef = finalizeMediaStoreWrite(/*keep=*/true);
 #endif
 
   setFileTransferStatus("");
@@ -1361,12 +1488,16 @@ void ClientController::onBlobEndReceived(const std::string& blobId) {
       d.usesMediaStore ? (isImageFilename(d.filename) ? tr("Galeria") : tr("Descargas")) : savedPath;
 
   if (d.finalTagSeen) {
-    pendingBlobDownloads_.erase(blobId);
     if (localStore_.isUnlocked()) {
       try {
-        localStore_.deletePendingBlobDownload(blobId);
+        localStore_.setAttachmentLocalRef(d.attachmentId, localRef.toStdString());
+        QFile saved(localRef);
+        if (isImageFilename(d.filename) && saved.open(QIODevice::ReadOnly)) {
+          localStore_.saveThumbnail(d.attachmentId, makeThumbnail(&saved));
+        }
       } catch (const std::exception&) {
       }
+      emit attachmentsChanged(QString::fromStdString(d.originKey));
     }
     logChat(d.originKey, /*Peer=*/2, QString::fromStdString(d.sender),
            tr("Archivo '%1' recibido y verificado -> %2").arg(d.filename, location));
@@ -1676,7 +1807,6 @@ void ClientController::endSession() {
   pendingGroupInvitees_.clear();
   pendingInvites_.clear();
   emit pendingInvitesChanged();
-  pendingBlobDownloads_.clear();
   unreadCounts_.clear();
 }
 
@@ -1777,19 +1907,18 @@ void ClientController::onFrameReceived(MsgType type, Bytes payload) {
               auto session = localStore_.loadSession(peer);
               if (session) crypto_.importSession(peer, *session);
             }
-            pendingBlobDownloads_.clear();
-            for (const auto& rec : localStore_.loadPendingBlobDownloads()) {
-              PendingBlobDownload pending;
-              pending.originKey = rec.originKey;
-              pending.sender = rec.sender;
-              pending.filename = QString::fromStdString(rec.filename);
-              pending.fileSize = rec.fileSize;
-              if (rec.fileKey.size() == templar::crypto::kFileKeyBytes &&
-                  rec.fileHeader.size() == templar::crypto::kFileHeaderBytes) {
-                std::copy(rec.fileKey.begin(), rec.fileKey.end(), pending.key.begin());
-                std::copy(rec.fileHeader.begin(), rec.fileHeader.end(), pending.header.begin());
-                pendingBlobDownloads_[rec.blobId] = std::move(pending);
-              }
+            // De versiones anteriores a la ficha del chat.
+            for (const auto& old : localStore_.loadPendingBlobDownloads()) {
+              AttachmentRecord rec;
+              rec.conversationKey = old.originKey;
+              rec.who = old.sender;
+              rec.filename = old.filename;
+              rec.fileSize = old.fileSize;
+              rec.blobId = old.blobId;
+              rec.fileKey = old.fileKey;
+              rec.fileHeader = old.fileHeader;
+              localStore_.addAttachment(rec);
+              localStore_.deletePendingBlobDownload(old.blobId);
             }
             loadHistoryFromStore();
 
