@@ -30,16 +30,29 @@ void Session::start() {
 asio::awaitable<void> Session::watchPreAuthTimeout() {
   // Se sale con el plazo cumplido (hay que cerrar) o cancelado: por un
   // login/registro correcto o porque la sesion ya acabo. Si es un vigilante,
-  // cancelado significa que touchWatch() puso un plazo nuevo.
+  // o espera a ser vinculado, cancelado significa que hay un plazo nuevo.
   for (;;) {
     boost::system::error_code ec;
     co_await preAuthTimer_.async_wait(asio::redirect_error(asio::use_awaitable, ec));
     if (!ec) break;
-    if (closed_ || !isWatching()) co_return;
+    if (closed_ || (!isWatching() && linkingUser_.empty())) co_return;
   }
 
   boost::system::error_code closeEc;
   socket_.lowest_layer().close(closeEc);
+}
+
+void Session::revoke() {
+  revoked_ = true;
+  asio::co_spawn(
+      socket_.get_executor(),
+      [self = shared_from_this()]() -> asio::awaitable<void> {
+        asio::steady_timer grace(co_await asio::this_coro::executor, std::chrono::seconds(2));
+        co_await grace.async_wait(asio::use_awaitable);
+        boost::system::error_code ec;
+        self->socket_.lowest_layer().close(ec);
+      },
+      asio::detached);
 }
 
 void Session::deliver(MsgType type, const Bytes& payload) {

@@ -22,8 +22,11 @@ Page {
     // los errores de la huella (que no pasan por ClientController en
     // absoluto) necesitan su propio sitio donde guardarse.
     property string biometricError: ""
+    property bool usedBiometric: false
 
     function signIn() {
+        usedBiometric = false
+        biometricError = ""
         controller.login(hostField.text, userField.text, passField.text)
     }
 
@@ -32,22 +35,30 @@ Page {
     // automatico) para no disparar una navegacion no deseada en ese caso.
     Connections {
         target: controller
+        function onAuthRejected() {
+            if (!page.usedBiometric) return
+            page.biometricError = qsTr("La huella es correcta, pero el servidor no acepta la contraseña guardada para '%1'. Entra escribiendola y vuelve a activar la huella en Ajustes.").arg(biometric.username)
+        }
         function onLoginSucceeded() {
+            page.biometricError = ""
             passField.clear()
             page.StackView.view.push("ChatListPage.qml")
         }
     }
 
-    // La huella nunca guarda el usuario (nunca fue secreto, ya vive en
-    // rememberedUsername()) -- solo la contraseña, cifrada con la clave del
-    // Keystore. Al confirmar la huella, se llama a controller.login() con
-    // ambos exactamente igual que si se hubieran escrito a mano.
+    // La contraseña guardada es de una cuenta concreta: se entra en esa, sea
+    // cual sea la ultima que se haya usado.
     Connections {
         target: biometric
         function onUnlockFinished(success, password, errorMessage) {
             if (success) {
                 page.biometricError = ""
-                controller.login(hostField.text, controller.rememberedUsername(), password)
+                page.usedBiometric = true
+                hostField.text = biometric.server
+                userField.text = biometric.username
+                controller.login(biometric.server, biometric.username, password)
+            } else if (errorMessage === "INVALIDATED") {
+                page.biometricError = qsTr("Han cambiado las huellas del telefono. Entra con tu contraseña y vuelve a activar la huella en Ajustes.")
             } else if (errorMessage !== "CANCELLED") {
                 page.biometricError = errorMessage
             }
@@ -63,6 +74,7 @@ Page {
         if (savedHost.length > 0) hostField.text = savedHost
         var savedUser = controller.rememberedUsername()
         if (savedUser.length > 0) userField.text = savedUser
+        biometric.adopt(savedUser, savedHost)
     }
 
     SettingsDialog {
@@ -140,7 +152,7 @@ Page {
 
         // Oculto si no hay huella activada.
         TemplarButton {
-            text: qsTr("Usar huella")
+            text: qsTr("Entrar con huella como %1").arg(biometric.username)
             visible: biometric.available && biometric.enabled
             enabled: !controller.busy
             Layout.fillWidth: true
@@ -150,7 +162,7 @@ Page {
         // Mismo criterio que loginErrorLabel_ en el cliente de escritorio:
         // oculta mientras no haya error, texto en rojo cuando lo hay.
         Label {
-            text: controller.errorText.length > 0 ? controller.errorText : page.biometricError
+            text: [controller.errorText, page.biometricError].filter(t => t.length > 0).join("\n\n")
             visible: text.length > 0
             wrapMode: Text.WordWrap
             color: "#ff6b6b"

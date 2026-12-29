@@ -24,11 +24,10 @@
 
 #include "ChatHistoryModel.hpp"
 #include "ConversationListModel.hpp"
-#include "CryptoEngine.hpp"
 #include "LocalStore.hpp"
 #include "MessagePayload.hpp"
+#include "Messenger.hpp"
 #include "NetworkManager.hpp"
-#include "OutboundQueue.hpp"
 #include "templar/Protocol.hpp"
 #include "templar/crypto/FileCrypto.hpp"
 
@@ -84,6 +83,14 @@ class ClientController : public QObject {
   // incomingTransfer_) -- equivalente movil de transferLabel_/
   // transferProgress_ en el escritorio. Texto vacio significa "sin
   // transferencia activa".
+  // Este dispositivo es nuevo en la cuenta: el codigo que hay que escribir en
+  // otro. Vacio si no se esta vinculando.
+  Q_PROPERTY(QString linkCode READ linkCode NOTIFY linkCodeChanged)
+  Q_PROPERTY(int linkDevicesOnline READ linkDevicesOnline NOTIFY linkCodeChanged)
+  // Otro dispositivo que pide entrar en la cuenta: {id, name}; id 0 si ninguno.
+  Q_PROPERTY(QVariantMap linkRequest READ linkRequest NOTIFY linkRequestChanged)
+  // Los de la cuenta: {id, name, current, online, lastSeen}.
+  Q_PROPERTY(QVariantList devices READ devices NOTIFY devicesChanged)
   Q_PROPERTY(QString fileTransferStatus READ fileTransferStatus NOTIFY fileTransferStatusChanged)
   Q_PROPERTY(double fileTransferProgress READ fileTransferProgress NOTIFY fileTransferProgressChanged)
   // Respuesta pendiente -- equivalente movil de hasPendingReply_/
@@ -114,6 +121,10 @@ class ClientController : public QObject {
   QObject* conversationsObject() { return &conversations_; }
   QObject* historyObject() { return &history_; }
   QVariantList pendingInvites() const { return pendingInvites_; }
+  QString linkCode() const { return linkCode_; }
+  int linkDevicesOnline() const { return linkDevicesOnline_; }
+  QVariantMap linkRequest() const;
+  QVariantList devices() const;
   QString fileTransferStatus() const { return fileTransferStatus_; }
   double fileTransferProgress() const { return fileTransferProgress_; }
   bool hasPendingReply() const { return hasPendingReply_; }
@@ -132,6 +143,14 @@ class ClientController : public QObject {
   Q_INVOKABLE void acceptCertificate();
   Q_INVOKABLE void rejectCertificate();
 
+  Q_INVOKABLE void cancelLinking();
+  // Se han perdido los demas dispositivos: la cuenta empieza con claves nuevas.
+  Q_INVOKABLE void resetAccountKeys();
+  // false si el codigo no es el que ensena el otro.
+  Q_INVOKABLE bool approveLink(quint32 requestId, const QString& code);
+  Q_INVOKABLE void rejectLink(quint32 requestId);
+  Q_INVOKABLE void removeDevice(quint32 deviceId);
+
   Q_INVOKABLE void retryConnection() { checkConnectionNow(); }
   Q_INVOKABLE void copyText(const QString& text);
   Q_INVOKABLE void clearError() { setErrorText(QString()); }
@@ -148,11 +167,12 @@ class ClientController : public QObject {
   // alcance por ahora.
   Q_INVOKABLE QString rememberedServerAddress() const;
   Q_INVOKABLE QString rememberedUsername() const;
+  // ¿Es la contraseña de la sesion abierta?
+  Q_INVOKABLE bool checkPassword(const QString& password) const;
 
   // Anade un chat 1-a-1 a la lista (si no estaba ya) y se suscribe a su
   // presencia -- pero solo tras preguntar al servidor si el usuario existe
-  // (LookupUser); si no existe, no se anade y se muestra un error (ver el
-  // case LookupUserResult de onFrameReceived).
+  // (LookupUser); si no existe, no se anade y se avisa con startChatFailed.
   Q_INVOKABLE void startChat(const QString& peerUsername);
 
   // Puente hacia DebugLog::debugLog() para QML -- no hace nada salvo en un
@@ -315,6 +335,8 @@ class ClientController : public QObject {
   // bien, para que QML pueda navegar a ChatListPage sin tener que vigilar
   // `loggedIn` a mano con un Connections/onLoggedInChanged.
   void loginSucceeded();
+  // El servidor (o el almacen local) ha rechazado las credenciales.
+  void authRejected();
   void onlineChanged();
   void busyChanged();
   void backgroundAlertsChanged();
@@ -322,6 +344,8 @@ class ClientController : public QObject {
   // distinto del recordado). No se conecta hasta acceptCertificate().
   void certificatePrompt(const QString& server, const QString& fingerprint, bool changed);
   // Hay que mostrar este chat (lo acaba de crear el usuario).
+  // startChat() no ha podido abrir el chat; el motivo, para el dialogo.
+  void startChatFailed(const QString& reason);
   void openConversationRequested(const QString& key, const QString& name, bool isGroup);
   void removedFromGroup(const QString& groupKey);
 
@@ -332,6 +356,9 @@ class ClientController : public QObject {
   // NOTIFYables) y QML no detectaria el cambio por si solo.
   void groupInfoChanged(const QString& groupKey);
   void pendingInvitesChanged();
+  void linkCodeChanged();
+  void linkRequestChanged();
+  void devicesChanged();
   void fileTransferStatusChanged();
   void fileTransferProgressChanged();
   void pendingReplyChanged();
@@ -375,6 +402,16 @@ class ClientController : public QObject {
   void onAppForeground();
   void resumeSession();
   void endSession();
+  void connectMessenger();
+  void onLoggedIn(bool resumed);
+  void onMessage(const templar::client::Messenger::Message& message);
+  void onSendFailed(const std::string& to, templar::client::OutboundQueue::Failure failure,
+                    const QString& detail);
+  // La linea con la que se ensena un archivo. Vacia si el puntero no es valido.
+  QString rememberFile(const templar::client::Messenger::Message& message);
+  void removeInvite(quint32 inviteId);
+  void setLinkCode(const QString& code, int devicesOnline = 0);
+  void removeLinkRequest(quint32 requestId);
   void setStatusText(const QString& text);
   void setErrorText(const QString& text);
   void setUsername(const std::string& value);
@@ -388,10 +425,8 @@ class ClientController : public QObject {
   // que ChatListPage.qml lo pinte) y en LocalStore (para que sobreviva a
   // cerrar la app).
   void markUnread(const std::string& key);
-  void clearUnread(const std::string& key);
-
-  templar::proto::Bytes buildRegisterPayload(const std::string& username,
-                                             const std::string& password) const;
+  // tell: avisar a los demas dispositivos propios de que se ha leido.
+  void clearUnread(const std::string& key, bool tell = true);
 
   // Anade `line` al historial en memoria de `peerKey`, la persiste en
   // LocalStore, y si esa conversacion es la activa la refleja tambien en
@@ -409,7 +444,8 @@ class ClientController : public QObject {
   // ChatHistoryModel::ChatLine::replyToSender.
   void logChat(const std::string& peerKey, int kind, const QString& who, const QString& text,
               bool rawHtml = false, const QString& persistText = QString(), qint64 timestamp = 0,
-              const QString& replyToSender = QString(), const QString& replyToText = QString());
+              const QString& replyToSender = QString(), const QString& replyToText = QString(),
+              const std::string& uid = std::string());
   // Anade una linea a la conversacion "Sistema" -- equivalente movil de
   // MainWindow::logSystem. Solo se llama para eventos importantes
   // (conectar/desconectar/login/registro/errores), no para cada
@@ -434,27 +470,6 @@ class ClientController : public QObject {
   // MainWindow::startSelfFileAttach.
   void startSelfFileAttach(const QUrl& fileUrl);
 
-  // Encola una copia de `payload` para cada miembro del grupo salvo yo.
-  void fanOutToGroup(const QString& groupKey, const templar::proto::Bytes& payload);
-
-  // Guarda el estado del ratchet con `peer` en LocalStore tras cifrar o
-  // descifrar -- equivalente movil de MainWindow::trySaveSession. Nunca
-  // propaga una excepcion: un fallo guardando no debe romper el
-  // envio/recepcion en vivo.
-  void trySaveSession(const std::string& peer);
-
-  // Busca en LocalStore la one-time prekey privada cuya publica coincide
-  // con la que el remitente dice haber usado, y la consume (borra) si la
-  // encuentra -- equivalente movil de MainWindow::takeMatchingOneTimePrekey.
-  std::optional<templar::crypto::X25519KeyPair> takeMatchingOneTimePrekey(
-      const templar::proto::Bytes& usedOneTimePrekeyPub);
-
-  // Repone el pool local de one-time prekeys hasta el objetivo si esta por
-  // debajo del minimo, y republica el pool completo -- equivalente movil
-  // de MainWindow::ensureOneTimePrekeys. Se llama una vez tras cada login
-  // exitoso.
-  void ensureOneTimePrekeys();
-
   // Repuebla conversations_/conversationHistory_ desde LocalStore tras un
   // login con almacen existente -- equivalente movil de
   // MainWindow::loadHistoryFromStore. Los grupos conocidos (via
@@ -467,16 +482,13 @@ class ClientController : public QObject {
   // comentario de sendFile para el mecanismo). ---
   void sendBlobPointerAndFinish();
   // Apunta el archivo en la ficha del chat, con miniatura si `image` lo es.
-  void rememberAttachment(templar::client::AttachmentRecord rec, QIODevice* image);
+  int64_t rememberAttachment(templar::client::AttachmentRecord rec, QIODevice* image);
+  // ownAttachment: ver OutgoingTransfer.
+  void beginUpload(const QString& path, const QString& filename, const std::string& peer,
+                   bool isGroup, int64_t ownAttachment);
   void startAttachmentDownload(const templar::client::AttachmentRecord& rec);
   // false si la copia local ya no existe o nada sabe abrirla.
   bool openLocalRef(const QString& ref);
-  // sentAt: hora real de envio (campo sentAt de DeliverMsg/DeliverGroupMsg),
-  // no la de recepcion -- ver el comentario de logChat.
-  void onFileBlobPointerReceived(const std::string& originKey, const std::string& sender,
-                                 const std::string& blobId, const QString& filename,
-                                 quint64 fileSize, const templar::proto::Bytes& fileKey,
-                                 const templar::proto::Bytes& fileHeader, qint64 sentAt);
   void onBlobDataReceived(const std::string& blobId, const templar::proto::Bytes& chunk);
   void onBlobEndReceived(const std::string& blobId);
   void onBlobNotFound(const std::string& blobId, const QString& reason);
@@ -590,12 +602,9 @@ class ClientController : public QObject {
   QString resolveOriginalFilename(const QUrl& fileUrl);
 
   templar::client::NetworkManager net_;
-  templar::client::CryptoEngine crypto_;
   templar::client::LocalStore localStore_;
-  // Todo lo que se cifra y se envia pasa por aqui, en orden. Usa net_ y crypto_.
-  templar::client::OutboundQueue outbox_{net_, crypto_};
-  // Cuenta a la que pertenecen la identidad y las sesiones de crypto_.
-  std::string cryptoOwner_;
+  // Entrar, cifrar, descifrar y repartir entre dispositivos. Usa net_ y localStore_.
+  templar::client::Messenger messenger_{net_, localStore_};
   ConversationListModel conversations_;
   ChatHistoryModel history_;
 
@@ -637,6 +646,10 @@ class ClientController : public QObject {
   // entrada es un QVariantMap {inviteId (quint32), groupName, inviter}.
   QVariantList pendingInvites_;
 
+  QString linkCode_;
+  int linkDevicesOnline_ = 0;
+  QList<QPair<quint32, QString>> linkRequests_;
+
   // --- Transferencia de archivos -- mismos structs/limites/mecanismo que
   // OutgoingTransfer/PendingBlobDownload/ActiveBlobDownload en
   // MainWindow.hpp del escritorio (ver el comentario de sendFile para el
@@ -653,6 +666,9 @@ class ClientController : public QObject {
     // Vacio hasta que llega UploadBlobBeginOk -- sendNextFileChunk no
     // arranca antes de tenerlo.
     std::string blobId;
+    // Archivo del chat propio: ya esta guardado y en pantalla, y se sube solo
+    // para los demas dispositivos.
+    int64_t ownAttachment = 0;
   };
   std::optional<OutgoingTransfer> outgoingTransfer_;
 
@@ -696,9 +712,6 @@ class ClientController : public QObject {
   std::string pendingUsername_;
   std::string pendingPassword_;
   AuthAction pendingAction_ = AuthAction::None;
-  // La contrasena se conserva en memoria (nunca en disco) mientras dure la
-  // sesion: el protocolo no tiene otra forma de volver a entrar tras un corte.
-  std::string sessionPassword_;
   QString host_;
   quint16 port_ = 0;
   QTimer reconnectTimer_;

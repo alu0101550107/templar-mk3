@@ -4,6 +4,7 @@
 
 #include <QFile>
 #include <QIcon>
+#include <QPointer>
 #include <QSystemTrayIcon>
 #include <QWidget>
 #include <memory>
@@ -13,11 +14,10 @@
 #include <unordered_set>
 #include <vector>
 
-#include "CryptoEngine.hpp"
 #include "LocalStore.hpp"
 #include "MessagePayload.hpp"
+#include "Messenger.hpp"
 #include "NetworkManager.hpp"
-#include "OutboundQueue.hpp"
 #include "Theme.hpp"
 #include "UpdateChecker.hpp"
 #include "templar/crypto/FileCrypto.hpp"
@@ -25,6 +25,7 @@
 class QLineEdit;
 class QPushButton;
 class QTextEdit;
+class QFrame;
 class QLabel;
 class QListWidget;
 class QListWidgetItem;
@@ -33,10 +34,14 @@ class QMenu;
 class QCloseEvent;
 class QProgressBar;
 class QTimer;
+class QDialog;
 
 namespace templar::client {
 
 class BackgroundWidget;
+class ChatView;
+class ConversationDelegate;
+class NewChatDialog;
 
 // Tipo de una linea de chat -- determina que color del Theme se usa al
 // renderizarla. Los valores coinciden con lo que se guarda como `kind` en
@@ -107,7 +112,6 @@ class MainWindow : public QWidget {
   bool eventFilter(QObject* watched, QEvent* event) override;
 
  private slots:
-  void onConnectClicked();
   void onRegisterClicked();
   void onLoginClicked();
   void onDisconnectClicked();
@@ -179,12 +183,33 @@ class MainWindow : public QWidget {
   // ChatLine::replyToSender.
   void logChat(const std::string& peerKey, LineKind kind, const QString& who, const QString& text,
               bool rawHtml = false, const QString& persistText = QString(), qint64 timestamp = 0,
-              const QString& replyToSender = QString(), const QString& replyToText = QString());
+              const QString& replyToSender = QString(), const QString& replyToText = QString(),
+              const std::string& uid = std::string());
   void ensureConversationListed(const std::string& key, const QString& label);
   void renderActiveConversation();
   void selectConversation(const std::string& key);
+  // Ultimo mensaje y hora en la barra lateral, y su sitio por recientes.
+  void refreshPreview(const std::string& key);
   QListWidgetItem* findConversationItem(const std::string& key) const;
-  void loadHistoryFromStore();
+  // includeSystem: false para releerlo a media sesion (ver historyImported).
+  void loadHistoryFromStore(bool includeSystem = true);
+
+  void onRegistered();
+  void onLoggedIn();
+  void onAuthFailed(const QString& reason);
+  void onLinkRequired(const QString& code, int devicesOnline);
+  void onLinkPending(quint32 requestId, const QString& deviceName);
+  void onMessage(const Messenger::Message& message);
+  void onSendFailed(const std::string& to, OutboundQueue::Failure failure, const QString& detail);
+  // Texto de la linea y registro en la lista de adjuntos. Vacio si el puntero no
+  // es valido.
+  QString rememberFile(const Messenger::Message& message);
+  void removeInvite(uint32_t inviteId);
+  void closeLinkDialogs();
+  // El dialogo abierto en el dispositivo nuevo, y los de cada peticion en uno que
+  // ya esta dentro.
+  QPointer<QDialog> linkCodeDialog_;
+  std::unordered_map<quint32, QPointer<QDialog>> approveDialogs_;
 
   // --- Busqueda dentro de la conversacion abierta ---
   // Solo busca en el chat activo (no global): usa QTextEdit::find(), que ya
@@ -203,7 +228,8 @@ class MainWindow : public QWidget {
   // memoria, el estilo del item en la barra lateral (negrita + "(N)"), y lo
   // persiste en LocalStore para que sobreviva a cerrar la app.
   void markUnread(const std::string& peerKey);
-  void clearUnread(const std::string& peerKey);
+  // tell: avisar a los demas dispositivos propios de que se ha leido.
+  void clearUnread(const std::string& peerKey, bool tell = true);
   void updateSidebarUnreadStyle(const std::string& peerKey);
   void loadUnreadCountsFromStore();
 
@@ -212,41 +238,15 @@ class MainWindow : public QWidget {
   // llegue la respuesta de la suscripcion).
   QIcon presenceIcon(bool online) const;
 
-  // Envuelve localStore_.saveSession en un try/catch -- un fallo de
-  // persistencia local NUNCA debe poder cortar el envio/recepcion de un
-  // mensaje en vivo (p.ej. abortar antes de mandar el Ack al servidor).
-  void trySaveSession(const std::string& peer);
-
-  // Si el pool local de one-time prekeys esta bajo, genera mas hasta el
-  // objetivo y publica TODAS las que haya en local (idempotente en el
-  // servidor). Se llama tras cada login -- barato, y asegura que el pool
-  // nunca se quede en cero aunque el cliente lleve mucho sin conectarse.
-  static constexpr size_t kOneTimePrekeyLowWatermark = 5;
-  static constexpr size_t kOneTimePrekeyTarget = 20;
-  void ensureOneTimePrekeys();
-  // Busca en LocalStore, por clave publica, la one-time prekey que el
-  // remitente dice haber usado para el primer mensaje que acaba de llegar
-  // -- y la CONSUME (se borra de LocalStore) si la encuentra. Vacio (y sin
-  // tocar nada) si usedOneTimePrekeyPub esta vacio, o si por lo que sea no
-  // se encuentra localmente (cae a X3DH en modo 3-DH, ver decryptFirst).
-  std::optional<templar::crypto::X25519KeyPair> takeMatchingOneTimePrekey(
-      const templar::proto::Bytes& usedOneTimePrekeyPub);
-
   // --- Grupos ---
   // Nombre a mostrar en la barra lateral para una clave de conversacion:
   // el nombre del grupo si `key` es un id de grupo conocido, o la propia
   // clave (username del peer) en caso contrario -- ver GroupInfo.
   QString displayLabelFor(const std::string& key) const;
 
-  // Registra la linea "propia" una sola vez y arranca el reparto (fan-out):
-  // un SendGroupMsg independiente por cada miembro, cifrado con el canal
-  // 1-a-1 que ya exista (o se bootstree) con cada uno -- ver OutboundQueue.
-  void sendGroupMessage(const std::string& groupId, const std::string& text);
-  void fanOutToGroup(const std::string& groupId, const templar::proto::Bytes& payload);
-
   // Refresca la etiqueta "Grupo: N miembro(s) -- admin: X" y la visibilidad
   // de los botones Expulsar/Anadir miembro/Salir para la conversacion activa.
-  void updateGroupHeader();
+  void updateChatHeader();
   // Quita un grupo de la barra lateral (no borra su historial local): usado
   // tanto cuando me expulsan/salgo como al descubrir en un MyGroups fresco
   // que ya no pertenezco a un grupo que si conocia.
@@ -265,7 +265,6 @@ class MainWindow : public QWidget {
   void respondToSelectedInvite(bool accept);
   void updateInvitePanelVisibility();
 
-  QString formatLine(const ChatLine& line) const;
 
   // --- Responder a un mensaje ---
   // Se activa al pulsar el icono ↩ de una linea (ver formatLine/eventFilter,
@@ -287,7 +286,7 @@ class MainWindow : public QWidget {
   // que escribir la fecha "a las 00:00" (la app no esta corriendo 24/7) o
   // "al primer mensaje del dia" (mas estado que mantener, y no cubriria
   // bien un lote de mensajes atrasados que abarque varios dias a la vez).
-  QString dateDividerHtml(qint64 epochSecs) const;
+  static QString dateText(qint64 epochSecs);
   static bool sameLocalDay(qint64 epochSecsA, qint64 epochSecsB);
   // Anade `line` a chatView_ si `key` es la conversacion activa ahora
   // mismo, insertando antes un separador de fecha si hace falta -- mismo
@@ -303,15 +302,17 @@ class MainWindow : public QWidget {
   // es el criterio para disparar una notificacion nativa al llegar mensaje.
   bool shouldNotify() const;
 
-  void setConnectedUiState(bool connected);
   void setLoggedInUiState(bool loggedIn);
+  // Conecta y, en cuanto hay conexion, registra o inicia sesion: un solo paso.
+  enum class AuthAction { None, Register, Login };
+  void startAuth(AuthAction action);
+  void sendPendingAuth();
   void setAuthInFlight(bool inFlight);
+  AuthAction pendingAuth_ = AuthAction::None;
+  bool authInFlight_ = false;
   // Vacia lo que hubiera en pantalla de otra cuenta.
   void clearAccountState();
   void setLoginError(const QString& message);
-
-  templar::proto::Bytes buildRegisterPayload(const std::string& username,
-                                             const std::string& password) const;
 
   // --- Transferencia de archivos ---
   // El archivo se cifra UNA vez con una clave simetrica propia (ver
@@ -342,18 +343,6 @@ class MainWindow : public QWidget {
   // (UploadBlobEndOk) -- ver sendNextFileChunk.
   void sendBlobPointerAndFinish();
 
-  // Llegada de un puntero a archivo: `originKey` es el peer o groupId bajo
-  // el que se registra en el historial (logChat), `sender` es quien lo
-  // mando de verdad (puede diferir de originKey en un grupo). Guarda la
-  // clave en pendingBlobDownloads_ y deja un enlace "Descargar" en el chat
-  // -- no se descarga sola, el usuario decide cuando (ver
-  // startBlobDownload).
-  // sentAt: hora real de envio (campo sentAt de DeliverMsg/DeliverGroupMsg),
-  // no la de recepcion -- ver el comentario de logChat.
-  void onFileBlobPointerReceived(const std::string& originKey, const std::string& sender,
-                                 const std::string& blobId, const QString& filename,
-                                 uint64_t fileSize, const templar::proto::Bytes& fileKey,
-                                 const templar::proto::Bytes& fileHeader, qint64 sentAt);
   // Se llama al pulsar un enlace "Descargar" (ver eventFilter). No hace
   // nada si blobId no esta en pendingBlobDownloads_ -- p.ej. si la app se
   // reinicio desde que llego el puntero (la clave solo vive en memoria, a
@@ -376,27 +365,20 @@ class MainWindow : public QWidget {
     // Vacio hasta que llega UploadBlobBeginOk -- sendNextFileChunk no
     // arranca antes de tenerlo.
     std::string blobId;
+    // Archivo del chat propio: ya esta guardado y en pantalla, y se sube solo
+    // para los demas dispositivos.
+    int64_t ownAttachment = 0;
   };
   std::optional<OutgoingTransfer> outgoingTransfer_;
+  bool beginUpload(const QString& path, const std::string& peer, bool isGroup,
+                   int64_t ownAttachment);
   QTimer* fileSendTimer_ = nullptr;
 
-  // Un puntero a archivo recibido y todavia sin descargar -- desaparece de
-  // aqui en cuanto se pulsa el enlace (startBlobDownload lo mueve a
-  // activeDownload_), asi que un id que ya no esta aqui significa "ya se
-  // esta descargando o ya se descargo, no ambas cosas otra vez".
-  struct PendingBlobDownload {
-    std::string originKey;
-    std::string sender;
-    QString filename;
-    uint64_t fileSize = 0;
-    templar::crypto::FileKey key{};
-    templar::crypto::FileHeader header{};
-  };
-  std::unordered_map<std::string, PendingBlobDownload> pendingBlobDownloads_;
 
   // La descarga en curso ahora mismo -- solo puede haber una a la vez,
   // mismo criterio que el antiguo incomingTransfer_.
   struct ActiveBlobDownload {
+    int64_t attachmentId = 0;
     std::string blobId;
     std::string originKey;
     std::string sender;
@@ -414,19 +396,11 @@ class MainWindow : public QWidget {
   std::optional<ActiveBlobDownload> activeDownload_;
 
   NetworkManager net_;
-  CryptoEngine crypto_;
   LocalStore localStore_;
+  Messenger messenger_{net_, localStore_};
   Theme theme_;
   templar::UpdateChecker updateChecker_;
   std::string myUsername_;
-  // Todo lo que se cifra y se envia pasa por aqui, en orden -- ver
-  // OutboundQueue.hpp. Declarada despues de net_ y crypto_, que usa.
-  OutboundQueue outbox_{net_, crypto_};
-  // Cuenta a la que pertenecen la identidad y las sesiones de crypto_.
-  std::string cryptoOwner_;
-
-  std::string pendingLoginPassword_;
-  std::string pendingLoginUsername_;
   bool loggedIn_ = false;
 
   // --- Responder a un mensaje ---
@@ -441,6 +415,8 @@ class MainWindow : public QWidget {
   // chat y cuya respuesta esta pendiente -- el chat no se lista hasta que
   // llega LookupUserResult confirmando que existen.
   std::unordered_set<std::string> pendingChatLookups_;
+  std::unordered_set<std::string> onlinePeers_;
+  QPointer<NewChatDialog> newChatDialog_;
   std::unordered_map<std::string, int> unreadCounts_;
 
   // --- Grupos ---
@@ -467,7 +443,6 @@ class MainWindow : public QWidget {
   // --- Pantalla de login ---
   QLineEdit* hostEdit_;
   QLineEdit* portEdit_;
-  QPushButton* connectButton_;
 
   QLineEdit* usernameEdit_;
   QLineEdit* passwordEdit_;
@@ -481,6 +456,7 @@ class MainWindow : public QWidget {
   QPushButton* searchToggleButton_;
 
   QListWidget* conversationList_;
+  ConversationDelegate* conversationDelegate_;
   QPushButton* newChatButton_;
   QPushButton* createGroupButton_;
 
@@ -491,7 +467,7 @@ class MainWindow : public QWidget {
   QPushButton* acceptInviteButton_;
   QPushButton* rejectInviteButton_;
 
-  QTextEdit* chatView_;
+  ChatView* chatView_;
 
   // Barra de busqueda: oculta por defecto, la abre/cierra searchToggleButton_.
   // Solo busca dentro de conversations_[activeConversation_] / chatView_.
@@ -502,6 +478,7 @@ class MainWindow : public QWidget {
   QLabel* searchCountLabel_;
   QPushButton* searchCloseButton_;
 
+  QLabel* chatTitleLabel_;
   QLabel* groupInfoLabel_;
   QPushButton* addMemberButton_;
   QPushButton* kickButton_;
@@ -514,6 +491,7 @@ class MainWindow : public QWidget {
   QLabel* replyBarLabel_;
   QPushButton* replyBarCloseButton_;
 
+  QFrame* composer_;
   QLineEdit* messageEdit_;
   QPushButton* sendButton_;
   QPushButton* emojiButton_;

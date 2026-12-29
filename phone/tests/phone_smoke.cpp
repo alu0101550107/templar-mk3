@@ -113,13 +113,25 @@ int main(int argc, char* argv[]) {
   check(waitFor([&] { return a.isOnline() && b.isOnline(); }) && proxy.accepted == 1,
         "registrarse inicia sesion solo, y la doble pulsacion no molesta");
 
+  QString refusal;
+  const auto spy = QObject::connect(&a, &ClientController::startChatFailed,
+                                    [&](const QString& reason) { refusal = reason; });
+  a.startChat("no_existe_nadie");
+  check(waitFor([&] { return refusal.contains("no_existe_nadie"); }) &&
+            !listData(a, "no_existe_nadie", -1).isValid() && a.errorText().isEmpty(),
+        "un usuario inexistente se avisa y no crea chat");
+  QObject::disconnect(spy);
+  check(a.checkPassword(pw) && !a.checkPassword("otra cosa"),
+        "la huella solo se activa con la contrasena de la sesion");
+
   a.startChat(bob);
   waitFor([&] { return listData(a, bob, -1).isValid(); });
   a.sendMessage(bob, "uno");
   a.sendMessage(bob, "dos");
   a.sendMessage(bob, "tres");
   check(waitFor([&] { return texts(b, alice).size() == 3; }) &&
-            texts(b, alice) == QStringList({"uno", "dos", "tres"}) && texts(a, bob).size() == 3,
+            texts(b, alice) == QStringList({"uno", "dos", "tres"}) &&
+            waitFor([&] { return texts(a, bob).size() == 3; }),
         "tres mensajes seguidos a un contacto nuevo llegan todos y en orden");
   check(listData(a, bob, ConversationListModel::PreviewRole).toString().endsWith("tres") &&
             listData(a, bob, -1).toInt() == 0,
@@ -164,6 +176,7 @@ int main(int argc, char* argv[]) {
               b.chatLinks(alice)[1].toMap()["url"] == "http://b.example",
           "los enlaces salen limpios de signos de puntuacion");
   }
+  QTest::qWait(300);
   const int before = static_cast<int>(texts(a, bob).size());
 
   // --- Corte ---
@@ -210,8 +223,56 @@ int main(int argc, char* argv[]) {
             !a.attachmentThumbnail(a.chatAttachments(bob)[1].toMap()["id"].toDouble()).isEmpty(),
         "la primera cuenta recupera su historial y su ficha");
   a.sendMessage(bob, "alice otra vez");
-  check(waitFor([&] { return texts(b, alice).last() == "alice otra vez"; }),
+  check(waitFor([&] { return texts(b, alice).last() == "alice otra vez"; }) &&
+            waitFor([&] { return texts(a, bob).last() == "alice otra vez"; }),
         "y sigue la misma conversacion cifrada");
+
+  // --- Segundo dispositivo de la misma cuenta ---
+  {
+    QGuiApplication::setApplicationName("templar_phone_smoke_2");
+    ClientController c;
+    c.login(direct, alice, pw);
+    check(waitFor([&] { return !c.linkCode().isEmpty() && a.linkRequest()["id"].toUInt() != 0; }) &&
+              !c.isLoggedIn() && c.linkDevicesOnline() == 1,
+          "un dispositivo nuevo ensena un codigo y el otro lo pide");
+    const quint32 request = a.linkRequest()["id"].toUInt();
+    check(!a.approveLink(request, "nada") && a.approveLink(request, c.linkCode()) &&
+              waitFor([&] { return c.isOnline() && texts(c, bob) == texts(a, bob); }) &&
+              c.linkCode().isEmpty() && a.linkRequest()["id"].toUInt() == 0,
+          "con el codigo entra y recibe el historial");
+    check(c.chatAttachments(bob).size() == 2 &&
+              waitFor([&] { return a.devices().size() == 2 && c.devices().size() == 2; }),
+          "tambien la ficha del chat y la lista de dispositivos");
+    c.sendMessage(bob, "desde el segundo");
+    check(waitFor([&] { return texts(a, bob).last() == "desde el segundo"; }) &&
+              texts(c, bob).last() == "desde el segundo",
+          "lo enviado desde uno sale en el otro");
+
+    QTemporaryDir dir;
+    QFile note(dir.filePath("nota.txt"));
+    (void)note.open(QIODevice::WriteOnly);
+    note.write("hola");
+    note.close();
+    c.sendFile(alice, QUrl::fromLocalFile(note.fileName()));
+    check(waitFor([&] { return a.chatAttachments(alice).size() == 1; }) &&
+              c.chatAttachments(alice).size() == 1 && texts(c, alice).size() == 1,
+          "un archivo propio llega al otro dispositivo, una vez");
+    a.openAttachment(a.chatAttachments(alice)[0].toMap()["id"].toDouble());
+    check(waitFor([&] { return a.chatAttachments(alice)[0].toMap()["local"].toBool(); }),
+          "y se puede descargar");
+
+    for (const QVariant& d : a.devices()) {
+      if (!d.toMap()["current"].toBool()) a.removeDevice(d.toMap()["id"].toUInt());
+    }
+    check(waitFor([&] { return !c.isLoggedIn(); }) && !c.errorText().isEmpty() &&
+              waitFor([&] { return a.devices().size() == 1; }) && a.isOnline(),
+          "al quitarlo se cierra su sesion y la otra sigue");
+    c.login(direct, alice, pw);
+    waitFor([&] { return !c.linkCode().isEmpty(); });
+    c.cancelLinking();
+    check(!c.isBusy() && waitFor([&] { return a.linkRequest()["id"].toUInt() == 0; }),
+          "cancelar retira la peticion");
+  }
 
   a.disconnectFromServer();
   a.login(direct, alice, "no es esta");

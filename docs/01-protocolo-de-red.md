@@ -106,18 +106,25 @@ Agrupados por tema (los numeros exactos estan en el propio archivo, con
 comentarios en cada uno explicando su payload):
 
 - **Cuenta**: `Register`/`RegisterOk`/`RegisterErr`, `Login`/`LoginOk`/`LoginErr`.
+- **Dispositivos**: `LinkRequired`, `LinkRequest`, `LinkPending`, `LinkApprove`/`LinkReject`,
+  `LinkApproved`/`LinkRejected`, `LinkResolved`, `ResetAccount`, `ListDevices`/`DeviceList`,
+  `RemoveDevice`/`DeviceRemoved`. Ver [07-dispositivos.md](07-dispositivos.md).
 - **Arranque de conversacion (X3DH)**: `FetchPrekeyBundle` -> `PrekeyBundle`/`PrekeyBundleErr`,
   `PublishOtpk` (subir prekeys de un solo uso -- ver [02-criptografia.md](02-criptografia.md)).
 - **Comprobar que un usuario existe**: `LookupUser` -> `LookupUserResult` (se usa
   al crear un chat, antes de listarlo; a diferencia de `FetchPrekeyBundle` no
   consume ninguna one-time prekey).
-- **Mensajeria 1 a 1**: `SendMsg` (cliente -> servidor) / `DeliverMsg`
-  (servidor -> cliente) / `Ack` (confirmar que se proceso, para poder
-  borrarlo de la cola de pendientes).
+- **Mensajeria**: `SendMsg` (cliente -> servidor) lleva una copia cifrada por
+  dispositivo del destinatario, y el servidor contesta con `SendResult`: `Ok`, `Error` o
+  `Stale` (la lista de dispositivos ha cambiado: viene la buena y se reintenta).
+  `DeliverMsg` (servidor -> cliente) entrega la copia de este dispositivo y `Ack`
+  confirma que se proceso, para poder borrarla de la cola de pendientes. Los de grupo
+  son los mismos mensajes con el id del grupo puesto.
 - **Presencia**: `SubscribePresence` / `PresenceUpdate`.
 - **Grupos**: `CreateGroup`, `InviteToGroup`, `AcceptGroupInvite`/`RejectGroupInvite`,
   `KickFromGroup`, `LeaveGroup`, `GroupMemberJoined`/`GroupMemberKicked`/`GroupMemberLeft`,
-  `SendGroupMsg`/`DeliverGroupMsg`, `MyGroups` (snapshot al loguear), `GroupErr`.
+  `GroupInviteResolved` (contestada desde otro dispositivo), `MyGroups` (snapshot al
+  loguear), `GroupErr`.
   Ver [05-grupos.md](05-grupos.md) para el porque de cada uno.
 
 Cada tipo tiene un comentario en `Protocol.hpp` documentando su payload

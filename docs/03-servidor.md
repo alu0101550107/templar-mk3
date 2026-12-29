@@ -151,8 +151,8 @@ frame.
 
 Dos estructuras en memoria (no en la base de datos, a proposito):
 
-- `online_`: `username -> weak_ptr<Session>` de quien esta conectado ahora
-  mismo. Se usa para decidir si un mensaje se puede entregar en vivo o solo
+- `online_`: las sesiones de cada usuario conectado ahora mismo, una por
+  dispositivo. Se usa para decidir si un mensaje se puede entregar en vivo o solo
   se queda en la cola.
 - `presenceSubscribers_`: quien quiere que le avisen si tal usuario se
   conecta/desconecta. Se pierde al reconectar a proposito -- no hay ningun
@@ -241,21 +241,20 @@ nuevos con caracteres de control se rechazan en el registro.
   todos los blobs de un usuario, y rechaza si superaria su cuota total
   (`kMaxBlobBytesPerUser`, 2 GB) -- incluye subidas a medio terminar, que ya
   ocupan disco de verdad.
-- **Buzon e invitaciones pendientes**: `Database::enqueueMessage`/
-  `enqueueGroupInvite` comprueban cuantas filas ya tiene pendientes ese
-  destinatario antes de insertar una mas (`kMaxPendingMailboxPerRecipient`
-  300 y `kMaxPendingMailboxBytes` 16 MB, `kMaxPendingInvitesPerRecipient` 50) -- sin esto, una cuenta legitima
-  (o comprometida) podria llenar sin limite el buzon de otra persona.
-  `handleSendMsg`/`handleSendGroupMsg` tambien acotan el tamaño de un
-  mensaje individual (`kMaxChatMessageBytes`, 1 MB) para que ese tope de
-  filas siga significando algo en bytes totales.
+- **Buzon e invitaciones pendientes**: cada dispositivo tiene su propio buzon, con
+  un tope de 1000 mensajes y 16 MB (`Database::storeMessage`). A uno olvidado en un
+  cajon se le deja de guardar sin molestar a los demas; solo si estan llenos todos
+  recibe el emisor un error. Las invitaciones a grupo pendientes, 50 por persona.
+  Cada copia cifrada mide como mucho `kMaxCiphertextBytes` (256 KB).
+- **Dispositivos**: 10 por cuenta (`kMaxDevicesPerUser`).
 - **One-time prekeys**: `handlePublishOtpk` ya limitaba cada LLAMADA a
   200 claves, pero nada impedia llamarlo en bucle sin fin -- `addOneTimePrekeys`
   ahora tambien acota el total acumulado por usuario (`kMaxOneTimePrekeysPerUser`,
   500), descartando en silencio lo que sobre.
 
-Cuando un mensaje no cabe en el buzon, el emisor recibe un `GroupErr` con
-contexto `envio` (reusado porque los clientes ya publicados lo muestran).
+Una base de datos anterior a los dispositivos no se puede convertir (faltan las
+firmas de cada uno): al arrancar se aparta como `<ruta>.anterior-<fecha>` y se
+empieza con una vacia.
 
 ## TLS: por que y como
 

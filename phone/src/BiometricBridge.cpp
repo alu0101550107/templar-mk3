@@ -52,15 +52,56 @@ bool BiometricBridge::enabled() const {
 #endif
 }
 
-void BiometricBridge::enable(const QString& password) {
+QString BiometricBridge::username() const {
 #ifdef Q_OS_ANDROID
-  QJniObject jPassword = QJniObject::fromString(password);
-  QJniObject::callStaticMethod<void>(kHelperClass, "enable",
-                                      "(Landroid/content/Context;Ljava/lang/String;)V",
-                                      QNativeInterface::QAndroidApplication::context(),
-                                      jPassword.object());
+  return QJniObject::callStaticObjectMethod(kHelperClass, "user",
+                                            "(Landroid/content/Context;)Ljava/lang/String;",
+                                            QJniObject(QNativeInterface::QAndroidApplication::context()).object())
+      .toString();
+#else
+  return {};
+#endif
+}
+
+QString BiometricBridge::server() const {
+#ifdef Q_OS_ANDROID
+  return QJniObject::callStaticObjectMethod(kHelperClass, "server",
+                                            "(Landroid/content/Context;)Ljava/lang/String;",
+                                            QJniObject(QNativeInterface::QAndroidApplication::context()).object())
+      .toString();
+#else
+  return {};
+#endif
+}
+
+void BiometricBridge::adopt(const QString& username, const QString& server) {
+#ifdef Q_OS_ANDROID
+  QJniObject::callStaticMethod<void>(
+      kHelperClass, "adopt", "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;)V",
+      QNativeInterface::QAndroidApplication::context(),
+      QJniObject::fromString(username).object<jstring>(),
+      QJniObject::fromString(server).object<jstring>());
+  emit enabledChanged();
+#else
+  Q_UNUSED(username);
+  Q_UNUSED(server);
+#endif
+}
+
+void BiometricBridge::enable(const QString& password, const QString& username,
+                             const QString& server) {
+#ifdef Q_OS_ANDROID
+  QJniObject::callStaticMethod<void>(
+      kHelperClass, "enable",
+      "(Landroid/content/Context;Ljava/lang/String;Ljava/lang/String;Ljava/lang/String;)V",
+      QNativeInterface::QAndroidApplication::context(),
+      QJniObject::fromString(password).object<jstring>(),
+      QJniObject::fromString(username).object<jstring>(),
+      QJniObject::fromString(server).object<jstring>());
 #else
   Q_UNUSED(password);
+  Q_UNUSED(username);
+  Q_UNUSED(server);
   emit enableFinished(false, tr("No disponible fuera de Android"));
 #endif
 }
@@ -88,6 +129,7 @@ void BiometricBridge::handleEnableResult(bool success, QString errorMessage) {
 }
 
 void BiometricBridge::handleUnlockResult(bool success, QString password, QString errorMessage) {
+  emit enabledChanged();  // una clave invalidada se retira sola
   emit unlockFinished(success, password, errorMessage);
 }
 

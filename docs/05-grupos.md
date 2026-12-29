@@ -1,8 +1,7 @@
 # 05 -- Grupos: cifrado 1 a 1 reciclado, sin cripto nueva
 
 Archivos relevantes: `server/src/{Database,Router}.cpp` (las partes de
-grupo), `client/src/MainWindow.cpp` (busca `sendGroupMessage`,
-`continueGroupFanout`), `client/src/CreateGroupDialog.{hpp,cpp}`.
+grupo), `client/src/Messenger.cpp` (`send`), `client/src/OutboundQueue.cpp`, `client/src/CreateGroupDialog.{hpp,cpp}`.
 
 ## La decision de diseño mas importante: fan-out, no cifrado de grupo
 
@@ -25,36 +24,15 @@ probado, y el coste (cifrar N veces en vez de una) es insignificante a esa
 escala. La contrapartida es que no escala a grupos grandes -- si algun dia
 hiciera falta, Sender Keys seria el siguiente paso logico.
 
-## `sendGroupMessage`: el fan-out paso a paso
+## `Messenger::send`: el fan-out paso a paso
 
-`client/src/MainWindow.cpp`. Cuando escribes en un grupo:
+Al escribir en un grupo, `Messenger::send` enseña el mensaje ya y mete una copia en
+la cola de cada miembro (ver `OutboundQueue` en [04-cliente.md](04-cliente.md)). Cada
+cola avanza por su cuenta: si a alguien hay que pedirle el bundle, los demas no
+esperan. Dentro de cada una, el mensaje se cifra una vez por dispositivo.
 
-```cpp
-void MainWindow::sendGroupMessage(const std::string& groupId, const std::string& text) {
-  logChat(groupId, LineKind::Own, ...);          // se muestra ya, optimista
-  activeGroupFanout_ = GroupFanout{groupId, text, /* lista de miembros menos yo */};
-  continueGroupFanout();
-}
-```
-
-`continueGroupFanout()` recorre la lista de miembros pendientes. Para cada
-uno: si ya hay una sesion Double Ratchet establecida (`crypto_.hasSession`),
-cifra y manda directo (`SendGroupMsg`, con `isFirst=0`). Si NO hay sesion
-todavia (es la primera vez que le escribes a esa persona, sea por el grupo
-o porque nunca hablaste con ella 1 a 1), hace falta el mismo baile de X3DH
-que en un chat normal: pide `FetchPrekeyBundle`, **para el bucle ahi
-mismo**, y lo retoma desde el `case MsgType::PrekeyBundle` de
-`onFrameReceived` en cuanto llega la respuesta.
-
-Este "parar y retomar" es necesario porque el protocolo (`FetchPrekeyBundle`
--> `PrekeyBundle`) no dice a quien pertenece la respuesta -- solo puede
-haber una peticion de bootstrap en vuelo a la vez por diseño, asi que el
-resto de la cola de miembros simplemente espera su turno.
-
-Importante: las sesiones Double Ratchet estan indexadas solo por username
-(`CryptoEngine::sessions_`), no por "conversacion". Si ya le escribiste 1 a
-1 a Bob antes, el mensaje de grupo hacia Bob usa esa MISMA sesion (avanza el
-ratchet un paso mas) -- no crea una sesion "de grupo" aparte.
+Las sesiones estan indexadas por dispositivo, no por conversacion: si ya le
+escribiste 1 a 1 a Bob, el mensaje de grupo usa esa misma sesion.
 
 ## Autorizacion: el servidor decide, no el cliente
 
@@ -63,7 +41,7 @@ mandar que a quien** -- si eso se dejara enteramente al cliente, cualquiera
 con un cliente modificado podria auto-invitarse a un grupo o mandar
 mensajes a nombre de un grupo del que no es miembro.
 
-`Router::handleSendGroupMsg` comprueba, antes de reenviar nada, que tanto
+`Router::handleSendMsg` comprueba, antes de reenviar nada, que tanto
 quien manda como el destinatario sean miembros ACTUALES del grupo
 (`db_.isGroupMember(groupId, ...)`, dos veces). `handleInviteToGroup`
 comprueba que quien invita sea el admin. `handleKickFromGroup` igual. La

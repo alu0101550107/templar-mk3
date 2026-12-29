@@ -16,3 +16,7 @@ Symbols2**, generado con `build_icon_font.py` de este directorio.
 Para anadir un icono nuevo: edita `ICON_CODEPOINTS` en
 `build_icon_font.py`, vuelve a ejecutarlo, y copia el `.ttf` resultante a
 las dos ubicaciones de arriba.
+
+La letra de la interfaz es **JetBrains Mono** (SIL Open Font License 1.1).
+`templar.qrc` la toma de `phone/qml/assets/`, junto a su licencia
+(`JetBrainsMono-OFL.txt`), para no tener dos copias.

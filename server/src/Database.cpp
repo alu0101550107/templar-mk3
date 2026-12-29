@@ -2,9 +2,14 @@
 
 #include <sodium.h>
 
+#include <algorithm>
 #include <ctime>
+#include <filesystem>
+#include <iostream>
 #include <cstdio>
 #include <stdexcept>
+
+#include "templar/Protocol.hpp"
 
 namespace templar::server {
 
@@ -101,9 +106,42 @@ bool columnExists(sqlite3* db, const char* table, const char* column) {
   return found;
 }
 
+void stepDone(sqlite3* db, sqlite3_stmt* s, const char* what) {
+  if (sqlite3_step(s) != SQLITE_DONE) {
+    throw std::runtime_error(std::string(what) + " fallo: " + sqlite3_errmsg(db));
+  }
+}
+
+// BEGIN al crearla; ROLLBACK al destruirla si no se llego a commit().
+class Transaction {
+ public:
+  explicit Transaction(sqlite3* db) : db_(db) { run("BEGIN IMMEDIATE;"); }
+  ~Transaction() {
+    if (!done_) sqlite3_exec(db_, "ROLLBACK;", nullptr, nullptr, nullptr);
+  }
+  Transaction(const Transaction&) = delete;
+  Transaction& operator=(const Transaction&) = delete;
+  void commit() {
+    run("COMMIT;");
+    done_ = true;
+  }
+
+ private:
+  void run(const char* sql) {
+    if (sqlite3_exec(db_, sql, nullptr, nullptr, nullptr) != SQLITE_OK) {
+      throw std::runtime_error(std::string("SQLite: ") + sqlite3_errmsg(db_));
+    }
+  }
+  sqlite3* db_;
+  bool done_ = false;
+};
+
+int64_t nowSeconds() { return static_cast<int64_t>(std::time(nullptr)); }
+
 }  // namespace
 
 Database::Database(const std::string& path) {
+  setAsideOldDatabase(path);
   if (sqlite3_open(path.c_str(), &db_) != SQLITE_OK) {
     std::string err = db_ ? sqlite3_errmsg(db_) : "desconocido";
     throw std::runtime_error("No se pudo abrir la base de datos: " + err);
@@ -111,77 +149,109 @@ Database::Database(const std::string& path) {
 
   execOrThrow("PRAGMA journal_mode=WAL;");
   execOrThrow("PRAGMA foreign_keys=ON;");
+  createSchema();
+}
 
+// Las cuentas de antes tenian una unica identidad, y no hay clave de cuenta con
+// la que firmar dispositivos: no se pueden convertir sin sus duenos. Se guarda
+// la base de datos por si hiciera falta y se empieza de cero.
+void Database::setAsideOldDatabase(const std::string& path) {
+  if (!std::filesystem::exists(path)) return;
+  sqlite3* db = nullptr;
+  if (sqlite3_open(path.c_str(), &db) != SQLITE_OK) {
+    sqlite3_close(db);
+    throw std::runtime_error("No se pudo abrir la base de datos: " + path);
+  }
+  const bool old = columnExists(db, "users", "identity_pk_x25519");
+  // Todo a un unico archivo antes de moverlo, sin dejar nada en el -wal.
+  if (old) sqlite3_wal_checkpoint_v2(db, nullptr, SQLITE_CHECKPOINT_TRUNCATE, nullptr, nullptr);
+  sqlite3_close(db);
+  if (!old) return;
+
+  const std::string backup = path + ".anterior-" + std::to_string(nowSeconds());
+  std::filesystem::rename(path, backup);
+  for (const char* suffix : {"-wal", "-shm"}) {
+    if (std::filesystem::exists(path + suffix)) {
+      std::filesystem::rename(path + suffix, backup + suffix);
+    }
+  }
+  std::cout << "[Servidor] La base de datos es de una version sin dispositivos. Se conserva en "
+            << backup << " y se empieza una nueva: las cuentas hay que volver a crearlas.\n";
+}
+
+void Database::createSchema() {
   execOrThrow(
       "CREATE TABLE IF NOT EXISTS users ("
       "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
       "  username TEXT UNIQUE NOT NULL,"
       "  password_hash TEXT NOT NULL,"
-      "  identity_pk_x25519 BLOB NOT NULL,"
-      "  identity_pk_ed25519 BLOB NOT NULL,"
+      "  account_pk BLOB NOT NULL"
+      ");"
+      // AUTOINCREMENT: el id de un dispositivo quitado no se vuelve a usar.
+      "CREATE TABLE IF NOT EXISTS devices ("
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,"
+      "  card BLOB NOT NULL,"
       "  signed_prekey_pub BLOB NOT NULL,"
-      "  signed_prekey_sig BLOB NOT NULL"
-      ");");
-
-  execOrThrow(
+      "  signed_prekey_sig BLOB NOT NULL,"
+      "  token_hash BLOB NOT NULL,"
+      "  name TEXT NOT NULL,"
+      "  created_at INTEGER NOT NULL,"
+      "  last_seen INTEGER NOT NULL"
+      ");"
+      "CREATE INDEX IF NOT EXISTS idx_devices_user ON devices(user_id);"
       "CREATE TABLE IF NOT EXISTS mailbox ("
       "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-      "  recipient_id INTEGER NOT NULL REFERENCES users(id),"
+      "  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,"
       "  sender_username TEXT NOT NULL,"
-      "  is_first INTEGER NOT NULL DEFAULT 0,"
-      "  sender_identity_pk_x25519 BLOB,"
-      "  sender_ephemeral_pk BLOB,"
+      "  sender_device INTEGER NOT NULL,"
+      "  group_id TEXT NOT NULL,"
+      "  quiet INTEGER NOT NULL,"
+      "  is_first INTEGER NOT NULL,"
+      "  card BLOB NOT NULL,"
+      "  ephemeral_pk BLOB NOT NULL,"
+      "  one_time_prekey BLOB NOT NULL,"
       "  ciphertext BLOB NOT NULL,"
-      "  created_at INTEGER NOT NULL,"
-      "  group_id TEXT,"
-      "  used_otpk BLOB"
-      ");");
-  migrateMailboxSchema();
-  execOrThrow("CREATE INDEX IF NOT EXISTS idx_mailbox_recipient ON mailbox(recipient_id, id);");
-
-  execOrThrow(
+      "  created_at INTEGER NOT NULL"
+      ");"
+      "CREATE INDEX IF NOT EXISTS idx_mailbox_device ON mailbox(device_id, id);"
+      "CREATE TABLE IF NOT EXISTS sent_ids ("
+      "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
+      "  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,"
+      "  message_id BLOB NOT NULL,"
+      "  sent_at INTEGER NOT NULL,"
+      "  UNIQUE (device_id, message_id)"
+      ");"
       "CREATE TABLE IF NOT EXISTS one_time_prekeys ("
       "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-      "  user_id INTEGER NOT NULL REFERENCES users(id),"
+      "  device_id INTEGER NOT NULL REFERENCES devices(id) ON DELETE CASCADE,"
       "  public_key BLOB NOT NULL,"
-      "  used INTEGER NOT NULL DEFAULT 0"
-      ");");
-  migrateOneTimePrekeysSchema();
-
-  execOrThrow(
+      "  used INTEGER NOT NULL DEFAULT 0,"
+      "  UNIQUE (device_id, public_key)"
+      ");"
       "CREATE TABLE IF NOT EXISTS groups ("
       "  id TEXT PRIMARY KEY,"
       "  name TEXT NOT NULL,"
       "  admin_username TEXT NOT NULL,"
       "  created_at INTEGER NOT NULL"
-      ");");
-
-  execOrThrow(
+      ");"
       "CREATE TABLE IF NOT EXISTS group_members ("
       "  group_id TEXT NOT NULL REFERENCES groups(id),"
       "  username TEXT NOT NULL,"
       "  joined_at INTEGER NOT NULL,"
       "  PRIMARY KEY (group_id, username)"
-      ");");
-
-  execOrThrow(
+      ");"
       "CREATE TABLE IF NOT EXISTS group_invites ("
       "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
       "  group_id TEXT NOT NULL REFERENCES groups(id),"
       "  invitee_username TEXT NOT NULL,"
       "  inviter_username TEXT NOT NULL,"
       "  created_at INTEGER NOT NULL"
-      ");");
-
-  execOrThrow(
+      ");"
       "CREATE TABLE IF NOT EXISTS watch_tokens ("
-      "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
-      "  username TEXT NOT NULL,"
-      "  token_hash BLOB NOT NULL,"
-      "  UNIQUE (username, token_hash)"
-      ");");
-
-  execOrThrow(
+      "  device_id INTEGER PRIMARY KEY REFERENCES devices(id) ON DELETE CASCADE,"
+      "  token_hash BLOB NOT NULL"
+      ");"
       "CREATE TABLE IF NOT EXISTS blobs ("
       "  id TEXT PRIMARY KEY,"
       "  owner_username TEXT NOT NULL,"
@@ -189,35 +259,6 @@ Database::Database(const std::string& path) {
       "  created_at INTEGER NOT NULL,"
       "  complete INTEGER NOT NULL DEFAULT 0"
       ");");
-}
-
-// Bases de datos creadas antes de que existiera group_id no lo tienen
-// (CREATE TABLE IF NOT EXISTS no toca tablas ya existentes) -- se anade a
-// mano si falta, igual que hace LocalStore::migrateSchema en el cliente.
-void Database::migrateMailboxSchema() {
-  if (!columnExists(db_, "mailbox", "group_id")) {
-    execOrThrow("ALTER TABLE mailbox ADD COLUMN group_id TEXT;");
-  }
-  if (!columnExists(db_, "mailbox", "used_otpk")) {
-    execOrThrow("ALTER TABLE mailbox ADD COLUMN used_otpk BLOB;");
-  }
-}
-
-// Bases de datos anteriores a la columna `used`: ademas de anadirla hay que
-// quitar las copias repetidas que dejaba cada login (se republicaba el pool
-// entero sin comprobar nada) antes de poder crear el indice unico.
-void Database::migrateOneTimePrekeysSchema() {
-  if (!columnExists(db_, "one_time_prekeys", "used")) {
-    execOrThrow(
-        "BEGIN;"
-        "ALTER TABLE one_time_prekeys ADD COLUMN used INTEGER NOT NULL DEFAULT 0;"
-        "DELETE FROM one_time_prekeys WHERE id NOT IN "
-        "(SELECT MIN(id) FROM one_time_prekeys GROUP BY user_id, public_key);"
-        "COMMIT;");
-  }
-  execOrThrow(
-      "CREATE UNIQUE INDEX IF NOT EXISTS idx_otpk_user_key "
-      "ON one_time_prekeys(user_id, public_key);");
 }
 
 Database::~Database() {
@@ -233,155 +274,269 @@ void Database::execOrThrow(const char* sql) {
   }
 }
 
-bool Database::createUser(const std::string& username, const std::string& passwordHash,
-                          const Bytes& identityPkX25519, const Bytes& identityPkEd25519,
-                          const Bytes& signedPrekeyPub, const Bytes& signedPrekeySig) {
-  std::lock_guard<std::mutex> lock(mutex_);
-
-  Stmt s(db_,
-        "INSERT INTO users (username, password_hash, identity_pk_x25519, "
-        "identity_pk_ed25519, signed_prekey_pub, signed_prekey_sig) "
-        "VALUES (?, ?, ?, ?, ?, ?);");
+int64_t Database::userId(const std::string& username) {
+  Stmt s(db_, "SELECT id FROM users WHERE username = ?;");
   bindText(s, 1, username);
-  bindText(s, 2, passwordHash);
-  bindBlob(s, 3, identityPkX25519);
-  bindBlob(s, 4, identityPkEd25519);
-  bindBlob(s, 5, signedPrekeyPub);
-  bindBlob(s, 6, signedPrekeySig);
+  return sqlite3_step(s) == SQLITE_ROW ? sqlite3_column_int64(s, 0) : 0;
+}
 
-  int rc = sqlite3_step(s);
-  if (rc == SQLITE_CONSTRAINT) return false;  // username duplicado (UNIQUE)
-  if (rc != SQLITE_DONE) {
-    throw std::runtime_error(std::string("createUser fallo: ") + sqlite3_errmsg(db_));
+uint32_t Database::insertDevice(int64_t userId, const NewDevice& device) {
+  Stmt s(db_,
+         "INSERT INTO devices (user_id, card, signed_prekey_pub, signed_prekey_sig, token_hash, "
+         "name, created_at, last_seen) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7);");
+  sqlite3_bind_int64(s, 1, userId);
+  bindBlob(s, 2, device.card);
+  bindBlob(s, 3, device.signedPrekeyPub);
+  bindBlob(s, 4, device.signedPrekeySig);
+  bindBlob(s, 5, device.tokenHash);
+  bindText(s, 6, device.name);
+  sqlite3_bind_int64(s, 7, nowSeconds());
+  stepDone(db_, s, "insertDevice");
+  return static_cast<uint32_t>(sqlite3_last_insert_rowid(db_));
+}
+
+std::optional<uint32_t> Database::createUser(const std::string& username,
+                                             const std::string& passwordHash,
+                                             const Bytes& accountPk, const NewDevice& device) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Transaction tx(db_);
+  {
+    Stmt s(db_, "INSERT INTO users (username, password_hash, account_pk) VALUES (?, ?, ?);");
+    bindText(s, 1, username);
+    bindText(s, 2, passwordHash);
+    bindBlob(s, 3, accountPk);
+    int rc = sqlite3_step(s);
+    if (rc == SQLITE_CONSTRAINT) return std::nullopt;  // username duplicado (UNIQUE)
+    if (rc != SQLITE_DONE) {
+      throw std::runtime_error(std::string("createUser fallo: ") + sqlite3_errmsg(db_));
+    }
   }
-  return true;
+  uint32_t deviceId = insertDevice(sqlite3_last_insert_rowid(db_), device);
+  tx.commit();
+  return deviceId;
 }
 
 std::optional<Database::UserRecord> Database::findUser(const std::string& username) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  Stmt s(db_,
-        "SELECT id, username, password_hash, identity_pk_x25519, identity_pk_ed25519, "
-        "signed_prekey_pub, signed_prekey_sig FROM users WHERE username = ?;");
+  Stmt s(db_, "SELECT id, username, password_hash, account_pk FROM users WHERE username = ?;");
   bindText(s, 1, username);
-
   if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
 
   UserRecord rec;
   rec.id = sqlite3_column_int64(s, 0);
   rec.username = columnText(s, 1);
   rec.passwordHash = columnText(s, 2);
-  rec.identityPkX25519 = columnBlob(s, 3);
-  rec.identityPkEd25519 = columnBlob(s, 4);
-  rec.signedPrekeyPub = columnBlob(s, 5);
-  rec.signedPrekeySig = columnBlob(s, 6);
+  rec.accountPk = columnBlob(s, 3);
   return rec;
 }
 
-int64_t Database::enqueueMessage(const std::string& recipientUsername,
-                                 const std::string& senderUsername, bool isFirst,
-                                 const Bytes& senderIdentityPkX25519, const Bytes& senderEphemeralPk,
-                                 const Bytes& ciphertext, int64_t sentAt, const std::string& groupId,
-                                 const Bytes& usedOneTimePrekeyPub) {
+uint32_t Database::resetAccount(const std::string& username, const Bytes& accountPk,
+                                const NewDevice& device) {
   std::lock_guard<std::mutex> lock(mutex_);
-
+  Transaction tx(db_);
+  int64_t user = userId(username);
   {
-    Stmt count(db_,
-              "SELECT COUNT(*), COALESCE(SUM(LENGTH(ciphertext)), 0) FROM mailbox "
-              "WHERE recipient_id = (SELECT id FROM users WHERE username = ?);");
-    bindText(count, 1, recipientUsername);
-    if (sqlite3_step(count) == SQLITE_ROW &&
-        (sqlite3_column_int64(count, 0) >= kMaxPendingMailboxPerRecipient ||
-         sqlite3_column_int64(count, 1) + static_cast<int64_t>(ciphertext.size()) >
-             kMaxPendingMailboxBytes)) {
-      throw MailboxFullError("enqueueMessage: buzon de '" + recipientUsername + "' lleno");
-    }
+    Stmt s(db_, "UPDATE users SET account_pk = ? WHERE id = ?;");
+    bindBlob(s, 1, accountPk);
+    sqlite3_bind_int64(s, 2, user);
+    stepDone(db_, s, "resetAccount");
   }
-
-  Stmt s(db_,
-        "INSERT INTO mailbox (recipient_id, sender_username, is_first, "
-        "sender_identity_pk_x25519, sender_ephemeral_pk, ciphertext, created_at, group_id, "
-        "used_otpk) "
-        "SELECT id, ?, ?, ?, ?, ?, ?, ?, ? FROM users WHERE username = ?;");
-  bindText(s, 1, senderUsername);
-  sqlite3_bind_int(s, 2, isFirst ? 1 : 0);
-  bindBlob(s, 3, senderIdentityPkX25519);
-  bindBlob(s, 4, senderEphemeralPk);
-  bindBlob(s, 5, ciphertext);
-  sqlite3_bind_int64(s, 6, sentAt);
-  if (groupId.empty()) {
-    sqlite3_bind_null(s, 7);
-  } else {
-    bindText(s, 7, groupId);
+  {
+    Stmt s(db_, "DELETE FROM devices WHERE user_id = ?;");
+    sqlite3_bind_int64(s, 1, user);
+    stepDone(db_, s, "resetAccount");
   }
-  if (usedOneTimePrekeyPub.empty()) {
-    sqlite3_bind_null(s, 8);
-  } else {
-    bindBlob(s, 8, usedOneTimePrekeyPub);
-  }
-  bindText(s, 9, recipientUsername);
-
-  int rc = sqlite3_step(s);
-  if (rc != SQLITE_DONE) {
-    throw std::runtime_error(std::string("enqueueMessage fallo: ") + sqlite3_errmsg(db_));
-  }
-  if (sqlite3_changes(db_) == 0) {
-    throw std::runtime_error("enqueueMessage: destinatario '" + recipientUsername +
-                             "' no existe");
-  }
-  return sqlite3_last_insert_rowid(db_);
+  uint32_t deviceId = insertDevice(user, device);
+  tx.commit();
+  return deviceId;
 }
 
-std::vector<Database::MailboxRow> Database::fetchPending(const std::string& username) {
+std::optional<uint32_t> Database::addDevice(const std::string& username, const NewDevice& device) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Transaction tx(db_);
+  int64_t user = userId(username);
+  {
+    Stmt count(db_, "SELECT COUNT(*) FROM devices WHERE user_id = ?;");
+    sqlite3_bind_int64(count, 1, user);
+    if (sqlite3_step(count) != SQLITE_ROW ||
+        sqlite3_column_int64(count, 0) >= static_cast<int64_t>(proto::kMaxDevicesPerUser)) {
+      return std::nullopt;
+    }
+  }
+  uint32_t deviceId = insertDevice(user, device);
+  tx.commit();
+  return deviceId;
+}
+
+bool Database::removeDevice(const std::string& username, uint32_t deviceId) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Stmt s(db_, "DELETE FROM devices WHERE id = ? AND user_id = ?;");
+  sqlite3_bind_int64(s, 1, deviceId);
+  sqlite3_bind_int64(s, 2, userId(username));
+  stepDone(db_, s, "removeDevice");
+  return sqlite3_changes(db_) > 0;
+}
+
+std::vector<Database::DeviceRecord> Database::listDevices(const std::string& username) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Stmt s(db_,
+         "SELECT id, card, signed_prekey_pub, signed_prekey_sig, name, created_at, last_seen "
+         "FROM devices WHERE user_id = ? ORDER BY id;");
+  sqlite3_bind_int64(s, 1, userId(username));
+  std::vector<DeviceRecord> out;
+  while (sqlite3_step(s) == SQLITE_ROW) {
+    out.push_back({static_cast<uint32_t>(sqlite3_column_int64(s, 0)), columnBlob(s, 1),
+                   columnBlob(s, 2), columnBlob(s, 3), columnText(s, 4),
+                   sqlite3_column_int64(s, 5), sqlite3_column_int64(s, 6)});
+  }
+  return out;
+}
+
+std::optional<uint32_t> Database::findDevice(const std::string& username, const Bytes& tokenHash) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Stmt s(db_, "SELECT id FROM devices WHERE user_id = ? AND token_hash = ?;");
+  sqlite3_bind_int64(s, 1, userId(username));
+  bindBlob(s, 2, tokenHash);
+  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
+  return static_cast<uint32_t>(sqlite3_column_int64(s, 0));
+}
+
+void Database::touchDevice(uint32_t deviceId) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Stmt s(db_, "UPDATE devices SET last_seen = ? WHERE id = ?;");
+  sqlite3_bind_int64(s, 1, nowSeconds());
+  sqlite3_bind_int64(s, 2, deviceId);
+  stepDone(db_, s, "touchDevice");
+}
+
+Database::StoreResult Database::storeMessage(const OutgoingMessage& message) {
+  std::lock_guard<std::mutex> lock(mutex_);
+  Transaction tx(db_);
+  using Status = StoreResult::Status;
+
+  {
+    Stmt s(db_, "SELECT sent_at FROM sent_ids WHERE device_id = ? AND message_id = ?;");
+    sqlite3_bind_int64(s, 1, message.senderDevice);
+    bindBlob(s, 2, message.messageId);
+    if (sqlite3_step(s) == SQLITE_ROW) return {Status::Duplicate, sqlite3_column_int64(s, 0), {}, {}};
+  }
+
+  std::vector<uint32_t> devices;
+  {
+    Stmt s(db_, "SELECT id FROM devices WHERE user_id = ? ORDER BY id;");
+    sqlite3_bind_int64(s, 1, userId(message.recipient));
+    while (sqlite3_step(s) == SQLITE_ROW) {
+      auto id = static_cast<uint32_t>(sqlite3_column_int64(s, 0));
+      if (id == message.senderDevice) continue;
+      if (message.onlyDevice != 0 && id != message.onlyDevice) continue;
+      devices.push_back(id);
+    }
+  }
+  std::vector<uint32_t> covered;
+  for (const Envelope& e : message.envelopes) covered.push_back(e.deviceId);
+  std::sort(covered.begin(), covered.end());
+  if (covered != devices || devices.empty()) return {Status::Stale, 0, {}, devices};
+
+  StoreResult result{Status::Stored, nowSeconds(), {}, {}};
+  bool anyStored = false;
+  for (const Envelope& e : message.envelopes) {
+    {
+      Stmt count(db_,
+                 "SELECT COUNT(*), COALESCE(SUM(LENGTH(ciphertext)), 0) FROM mailbox "
+                 "WHERE device_id = ?;");
+      sqlite3_bind_int64(count, 1, e.deviceId);
+      if (sqlite3_step(count) == SQLITE_ROW &&
+          (sqlite3_column_int64(count, 0) >= kMaxPendingMailboxPerDevice ||
+           sqlite3_column_int64(count, 1) + static_cast<int64_t>(e.ciphertext.size()) >
+               kMaxPendingMailboxBytes)) {
+        // Un dispositivo olvidado en un cajon no debe impedir que lleguen los
+        // mensajes a los que si se usan.
+        result.mailboxIds.push_back(0);
+        continue;
+      }
+    }
+    Stmt s(db_,
+           "INSERT INTO mailbox (device_id, sender_username, sender_device, group_id, quiet, "
+           "is_first, card, ephemeral_pk, one_time_prekey, ciphertext, created_at) "
+           "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);");
+    sqlite3_bind_int64(s, 1, e.deviceId);
+    bindText(s, 2, message.sender);
+    sqlite3_bind_int64(s, 3, message.senderDevice);
+    bindText(s, 4, message.groupId);
+    sqlite3_bind_int(s, 5, message.quiet ? 1 : 0);
+    sqlite3_bind_int(s, 6, e.isFirst ? 1 : 0);
+    bindBlob(s, 7, e.card);
+    bindBlob(s, 8, e.ephemeralPk);
+    bindBlob(s, 9, e.oneTimePrekey);
+    bindBlob(s, 10, e.ciphertext);
+    sqlite3_bind_int64(s, 11, result.sentAt);
+    stepDone(db_, s, "storeMessage");
+    result.mailboxIds.push_back(sqlite3_last_insert_rowid(db_));
+    anyStored = true;
+  }
+  if (!anyStored) return {Status::MailboxFull, 0, {}, {}};
+
+  {
+    Stmt s(db_, "INSERT INTO sent_ids (device_id, message_id, sent_at) VALUES (?, ?, ?);");
+    sqlite3_bind_int64(s, 1, message.senderDevice);
+    bindBlob(s, 2, message.messageId);
+    sqlite3_bind_int64(s, 3, result.sentAt);
+    stepDone(db_, s, "storeMessage");
+  }
+  {
+    Stmt s(db_,
+           "DELETE FROM sent_ids WHERE device_id = ?1 AND id <= "
+           "(SELECT id FROM sent_ids WHERE device_id = ?1 ORDER BY id DESC LIMIT 1 OFFSET ?2);");
+    sqlite3_bind_int64(s, 1, message.senderDevice);
+    sqlite3_bind_int64(s, 2, kMaxSentIdsPerDevice);
+    stepDone(db_, s, "storeMessage");
+  }
+  tx.commit();
+  return result;
+}
+
+std::vector<Database::MailboxRow> Database::fetchPending(uint32_t deviceId) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   Stmt s(db_,
-        "SELECT m.id, m.sender_username, m.is_first, m.sender_identity_pk_x25519, "
-        "m.sender_ephemeral_pk, m.ciphertext, m.group_id, m.used_otpk, m.created_at "
-        "FROM mailbox m JOIN users u ON m.recipient_id = u.id "
-        "WHERE u.username = ? ORDER BY m.id ASC;");
-  bindText(s, 1, username);
+         "SELECT id, sender_username, sender_device, group_id, is_first, card, ephemeral_pk, "
+         "one_time_prekey, ciphertext, created_at FROM mailbox WHERE device_id = ? ORDER BY id;");
+  sqlite3_bind_int64(s, 1, deviceId);
 
   std::vector<MailboxRow> out;
   while (sqlite3_step(s) == SQLITE_ROW) {
     MailboxRow row;
     row.id = sqlite3_column_int64(s, 0);
-    row.senderUsername = columnText(s, 1);
-    row.isFirst = sqlite3_column_int(s, 2) != 0;
-    row.senderIdentityPkX25519 = columnBlob(s, 3);
-    row.senderEphemeralPk = columnBlob(s, 4);
-    row.ciphertext = columnBlob(s, 5);
-    row.groupId = columnText(s, 6);
-    row.usedOneTimePrekeyPub = columnBlob(s, 7);
-    row.createdAt = sqlite3_column_int64(s, 8);
+    row.sender = columnText(s, 1);
+    row.senderDevice = static_cast<uint32_t>(sqlite3_column_int64(s, 2));
+    row.groupId = columnText(s, 3);
+    row.envelope = {deviceId,         sqlite3_column_int(s, 4) != 0, columnBlob(s, 5),
+                    columnBlob(s, 6), columnBlob(s, 7),              columnBlob(s, 8)};
+    row.sentAt = sqlite3_column_int64(s, 9);
     out.push_back(std::move(row));
   }
   return out;
 }
 
-void Database::ackMessage(int64_t mailboxId, const std::string& username) {
+void Database::ackMessage(int64_t mailboxId, uint32_t deviceId) {
   std::lock_guard<std::mutex> lock(mutex_);
 
-  Stmt s(db_,
-        "DELETE FROM mailbox WHERE id = ? AND recipient_id = "
-        "(SELECT id FROM users WHERE username = ?);");
+  Stmt s(db_, "DELETE FROM mailbox WHERE id = ? AND device_id = ?;");
   sqlite3_bind_int64(s, 1, mailboxId);
-  bindText(s, 2, username);
-
-  if (sqlite3_step(s) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("ackMessage fallo: ") + sqlite3_errmsg(db_));
-  }
+  sqlite3_bind_int64(s, 2, deviceId);
+  stepDone(db_, s, "ackMessage");
 }
 
-std::vector<Database::PendingSummary> Database::fetchPendingSummaries(const std::string& username,
+std::vector<Database::PendingSummary> Database::fetchPendingSummaries(uint32_t deviceId,
                                                                       int64_t sinceId) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   Stmt s(db_,
-        "SELECT m.id, m.sender_username, m.group_id, g.name FROM mailbox m "
-        "JOIN users u ON m.recipient_id = u.id LEFT JOIN groups g ON g.id = m.group_id "
-        "WHERE u.username = ? AND m.id > ? ORDER BY m.id ASC;");
-  bindText(s, 1, username);
+         "SELECT m.id, m.sender_username, m.group_id, g.name FROM mailbox m "
+         "LEFT JOIN groups g ON g.id = m.group_id "
+         "WHERE m.device_id = ? AND m.id > ? AND m.quiet = 0 ORDER BY m.id;");
+  sqlite3_bind_int64(s, 1, deviceId);
   sqlite3_bind_int64(s, 2, sinceId);
 
   std::vector<PendingSummary> out;
@@ -392,45 +547,31 @@ std::vector<Database::PendingSummary> Database::fetchPendingSummaries(const std:
   return out;
 }
 
-void Database::addWatchToken(const std::string& username, const Bytes& tokenHash) {
+void Database::setWatchToken(uint32_t deviceId, const Bytes& tokenHash) {
   std::lock_guard<std::mutex> lock(mutex_);
-
-  // REPLACE le da un id nuevo: el token usado mas recientemente es el ultimo.
-  Stmt add(db_, "INSERT OR REPLACE INTO watch_tokens (username, token_hash) VALUES (?, ?);");
-  bindText(add, 1, username);
-  bindBlob(add, 2, tokenHash);
-  if (sqlite3_step(add) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("addWatchToken fallo: ") + sqlite3_errmsg(db_));
-  }
-
-  Stmt trim(db_,
-            "DELETE FROM watch_tokens WHERE username = ?1 AND id NOT IN "
-            "(SELECT id FROM watch_tokens WHERE username = ?1 ORDER BY id DESC LIMIT ?2);");
-  bindText(trim, 1, username);
-  sqlite3_bind_int(trim, 2, kMaxWatchTokens);
-  if (sqlite3_step(trim) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("addWatchToken fallo: ") + sqlite3_errmsg(db_));
-  }
+  Stmt s(db_, "INSERT OR REPLACE INTO watch_tokens (device_id, token_hash) VALUES (?, ?);");
+  sqlite3_bind_int64(s, 1, deviceId);
+  bindBlob(s, 2, tokenHash);
+  stepDone(db_, s, "setWatchToken");
 }
 
-void Database::removeWatchToken(const std::string& username, const Bytes& tokenHash) {
+void Database::removeWatchToken(uint32_t deviceId) {
   std::lock_guard<std::mutex> lock(mutex_);
-
-  Stmt s(db_, "DELETE FROM watch_tokens WHERE username = ? AND token_hash = ?;");
-  bindText(s, 1, username);
-  bindBlob(s, 2, tokenHash);
-  if (sqlite3_step(s) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("removeWatchToken fallo: ") + sqlite3_errmsg(db_));
-  }
+  Stmt s(db_, "DELETE FROM watch_tokens WHERE device_id = ?;");
+  sqlite3_bind_int64(s, 1, deviceId);
+  stepDone(db_, s, "removeWatchToken");
 }
 
-bool Database::isWatchToken(const std::string& username, const Bytes& tokenHash) {
+std::optional<uint32_t> Database::findWatchDevice(const std::string& username,
+                                                  const Bytes& tokenHash) {
   std::lock_guard<std::mutex> lock(mutex_);
-
-  Stmt s(db_, "SELECT 1 FROM watch_tokens WHERE username = ? AND token_hash = ?;");
-  bindText(s, 1, username);
+  Stmt s(db_,
+         "SELECT w.device_id FROM watch_tokens w JOIN devices d ON d.id = w.device_id "
+         "WHERE d.user_id = ? AND w.token_hash = ?;");
+  sqlite3_bind_int64(s, 1, userId(username));
   bindBlob(s, 2, tokenHash);
-  return sqlite3_step(s) == SQLITE_ROW;
+  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
+  return static_cast<uint32_t>(sqlite3_column_int64(s, 0));
 }
 
 std::string Database::createGroup(const std::string& name, const std::string& adminUsername) {
@@ -644,13 +785,8 @@ std::optional<std::string> Database::resolveInvite(int64_t inviteId, const std::
   return groupId;
 }
 
-void Database::addOneTimePrekeys(const std::string& username, const std::vector<Bytes>& publicKeys) {
+void Database::addOneTimePrekeys(uint32_t deviceId, const std::vector<Bytes>& publicKeys) {
   std::lock_guard<std::mutex> lock(mutex_);
-
-  Stmt user(db_, "SELECT id FROM users WHERE username = ?;");
-  bindText(user, 1, username);
-  if (sqlite3_step(user) != SQLITE_ROW) return;  // usuario inexistente -- se ignora en silencio
-  int64_t userId = sqlite3_column_int64(user, 0);
 
   // handlePublishOtpk (Router.cpp) ya limita cada LLAMADA a <=200 claves,
   // pero nada impide llamarlo en bucle sin fin -- este es el tope TOTAL
@@ -659,16 +795,16 @@ void Database::addOneTimePrekeys(const std::string& username, const std::vector<
   // invalido.
   int64_t existing = 0;
   {
-    Stmt count(db_, "SELECT COUNT(*) FROM one_time_prekeys WHERE user_id = ? AND used = 0;");
-    sqlite3_bind_int64(count, 1, userId);
+    Stmt count(db_, "SELECT COUNT(*) FROM one_time_prekeys WHERE device_id = ? AND used = 0;");
+    sqlite3_bind_int64(count, 1, deviceId);
     if (sqlite3_step(count) == SQLITE_ROW) existing = sqlite3_column_int64(count, 0);
   }
 
   for (const Bytes& pub : publicKeys) {
-    if (existing >= kMaxOneTimePrekeysPerUser) break;
+    if (existing >= kMaxOneTimePrekeysPerDevice) break;
 
-    Stmt s(db_, "INSERT OR IGNORE INTO one_time_prekeys (user_id, public_key) VALUES (?, ?);");
-    sqlite3_bind_int64(s, 1, userId);
+    Stmt s(db_, "INSERT OR IGNORE INTO one_time_prekeys (device_id, public_key) VALUES (?, ?);");
+    sqlite3_bind_int64(s, 1, deviceId);
     bindBlob(s, 2, pub);
     if (sqlite3_step(s) != SQLITE_DONE) {
       throw std::runtime_error(std::string("addOneTimePrekeys fallo: ") + sqlite3_errmsg(db_));
@@ -677,22 +813,19 @@ void Database::addOneTimePrekeys(const std::string& username, const std::vector<
   }
 }
 
-std::optional<Bytes> Database::takeOneTimePrekey(const std::string& username) {
+std::optional<Bytes> Database::takeOneTimePrekey(uint32_t deviceId) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   int64_t id;
-  int64_t userId;
   Bytes pub;
   {
     Stmt s(db_,
-          "SELECT o.id, o.public_key, o.user_id FROM one_time_prekeys o "
-          "JOIN users u ON u.id = o.user_id "
-          "WHERE u.username = ? AND o.used = 0 ORDER BY o.id ASC LIMIT 1;");
-    bindText(s, 1, username);
+          "SELECT id, public_key FROM one_time_prekeys "
+          "WHERE device_id = ? AND used = 0 ORDER BY id ASC LIMIT 1;");
+    sqlite3_bind_int64(s, 1, deviceId);
     if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
     id = sqlite3_column_int64(s, 0);
     pub = columnBlob(s, 1);
-    userId = sqlite3_column_int64(s, 2);
   }
 
   {
@@ -704,11 +837,11 @@ std::optional<Bytes> Database::takeOneTimePrekey(const std::string& username) {
   }
 
   Stmt prune(db_,
-            "DELETE FROM one_time_prekeys WHERE user_id = ?1 AND used = 1 AND id <= "
-            "(SELECT id FROM one_time_prekeys WHERE user_id = ?1 AND used = 1 "
+            "DELETE FROM one_time_prekeys WHERE device_id = ?1 AND used = 1 AND id <= "
+            "(SELECT id FROM one_time_prekeys WHERE device_id = ?1 AND used = 1 "
             "ORDER BY id DESC LIMIT 1 OFFSET ?2);");
-  sqlite3_bind_int64(prune, 1, userId);
-  sqlite3_bind_int64(prune, 2, kMaxUsedOneTimePrekeysPerUser);
+  sqlite3_bind_int64(prune, 1, deviceId);
+  sqlite3_bind_int64(prune, 2, kMaxUsedOneTimePrekeysPerDevice);
   if (sqlite3_step(prune) != SQLITE_DONE) {
     throw std::runtime_error(std::string("takeOneTimePrekey fallo: ") + sqlite3_errmsg(db_));
   }

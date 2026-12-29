@@ -2,5 +2,9 @@
   <qresource prefix="/">
     <file>great_helmet_logo.png</file>
     <file>templar-icons.ttf</file>
+    <file alias="JetBrainsMono-Regular.ttf">../../phone/qml/assets/JetBrainsMono-Regular.ttf</file>
+    <file alias="JetBrainsMono-Bold.ttf">../../phone/qml/assets/JetBrainsMono-Bold.ttf</file>
+    <file alias="JetBrainsMono-OFL.txt">../../phone/qml/assets/JetBrainsMono-OFL.txt</file>
+    <file alias="scanlines.png">../../phone/qml/assets/scanlines.png</file>
   </qresource>
 </RCC>

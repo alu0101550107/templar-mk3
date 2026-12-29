@@ -16,6 +16,7 @@
 #include <stdexcept>
 
 #include "CryptoEngine.hpp"
+#include "CryptoHelper.hpp"
 #include "LocalStore.hpp"
 #include "MessagePayload.hpp"
 #include "templar/crypto/Identity.hpp"
@@ -43,14 +44,8 @@ PersistedIdentity snapshotIdentity(const CryptoEngine& c) {
   return id;
 }
 
-PrekeyBundle bundleFromIdentity(const PersistedIdentity& id) {
-  PrekeyBundle bundle{};
-  std::memcpy(bundle.identityPkX25519, id.x.pk, crypto_box_PUBLICKEYBYTES);
-  std::memcpy(bundle.identityPkEd25519, id.ed.pk, crypto_sign_PUBLICKEYBYTES);
-  std::memcpy(bundle.signedPrekeyPub, id.signedPrekey.pk, crypto_box_PUBLICKEYBYTES);
-  bundle.signedPrekeySig = id.signedPrekeySig;
-  return bundle;
-}
+Bytes text(const char* s) { return MessagePayload::encodeText(s); }
+std::string read(const Bytes& b) { return MessagePayload::decode(b).text; }
 
 }  // namespace
 
@@ -68,101 +63,84 @@ int main(int argc, char* argv[]) {
   QFile::remove(QString::fromStdString(storeFilePath(bobUser)));
 
   try {
-    // --- "Primera sesion": Alice y Bob arrancan, se registran (simulado) y
-    // hablan ---
-    CryptoEngine aliceCrypto;
-    LocalStore aliceStore;
-    check(aliceStore.unlock(aliceUser, password) == UnlockResult::CreatedNew,
-         "primer unlock de alice debe crear un almacen nuevo");
-    aliceStore.saveIdentity(snapshotIdentity(aliceCrypto));
-
-    CryptoEngine bobCrypto1;
+    // --- "Primera sesion": Alice y Bob hablan ---
+    TestDevice alice(aliceUser), bob(bobUser), carol(carolUser);
     LocalStore bobStore1;
+    check(!bobStore1.exists(bobUser), "bob todavia no tiene almacen");
     check(bobStore1.unlock(bobUser, password) == UnlockResult::CreatedNew,
          "primer unlock de bob debe crear un almacen nuevo");
-    PersistedIdentity bobOriginalIdentity = snapshotIdentity(bobCrypto1);
-    bobStore1.saveIdentity(bobOriginalIdentity);
+    const PersistedAccount account{bob.account, bob.card.serialize(), Bytes(32, 7)};
+    bobStore1.saveDeviceKeys(snapshotIdentity(bob.engine), account);
 
-    // Esto es lo que el SERVIDOR guardaria de Bob en el registro -- su
-    // identidad de ESTA primera sesion. Debe seguir siendo valida despues
-    // de que Bob "reinicie" el cliente para que el fix cuente como tal.
-    PrekeyBundle bobBundleAsRegistered = bundleFromIdentity(bobOriginalIdentity);
-
-    OutboundFirstMessage first = aliceCrypto.encryptFirst(
-        bobUser, bobBundleAsRegistered, MessagePayload::encodeText("hola bob, soy alice"));
-    aliceStore.saveSession(bobUser, aliceCrypto.exportSession(bobUser));
-
-    std::string bobGot =
-        MessagePayload::decode(bobCrypto1.decryptFirst(aliceUser, first.senderIdentityPkX25519,
-                                                       first.senderEphemeralPk, first.ciphertext,
-                                                       /*usedOneTimePrekey=*/nullptr))
-            .text;
-    check(bobGot == "hola bob, soy alice", "bob debe descifrar el primer mensaje de alice");
-    bobStore1.saveSession(aliceUser, bobCrypto1.exportSession(aliceUser));
-
-    Bytes reply = bobCrypto1.encryptNext(aliceUser, MessagePayload::encodeText("hola alice, soy bob"));
-    bobStore1.saveSession(aliceUser, bobCrypto1.exportSession(aliceUser));
-
-    std::string aliceGot = MessagePayload::decode(aliceCrypto.decryptNext(bobUser, reply)).text;
-    check(aliceGot == "hola alice, soy bob", "alice debe descifrar la respuesta de bob");
-    aliceStore.saveSession(bobUser, aliceCrypto.exportSession(bobUser));
-
+    alice.meet(bob);
+    check(read(bob.engine.decrypt(alice.address(),
+                                  alice.engine.encrypt(bob.address(), text("hola bob, soy alice")),
+                                  nullptr)) == "hola bob, soy alice",
+         "bob debe descifrar el primer mensaje de alice");
+    const SealedMessage reply = bob.engine.encrypt(alice.address(), text("hola alice, soy bob"));
+    check(!reply.first && read(alice.engine.decrypt(bob.address(), reply, nullptr)) ==
+                              "hola alice, soy bob",
+         "alice debe descifrar la respuesta de bob");
+    bobStore1.savePeer(aliceUser, 1, bob.engine.exportPeer(alice.address()));
+    bobStore1.appendHistoryLine(aliceUser, 2, aliceUser, "hola bob, soy alice", false, 1000, "", "",
+                                "uid-1");
+    bobStore1.appendHistoryLine(aliceUser, 2, aliceUser, "repetido", false, 1000, "", "", "uid-1");
     std::cout << "[OK]   primera_sesion_intercambio_normal\n";
 
-    // --- Bob "cierra la ventana" (destruye sus objetos en memoria) ---
+    // --- Bob cierra la ventana y vuelve a abrir la app ---
     bobStore1.lock();
-    // bobCrypto1/bobStore1 salen de scope aqui abajo; en su lugar,
-    // reconstruimos como si el proceso hubiera arrancado de cero.
-
-    // --- Bob "vuelve a abrir la app" ---
-    CryptoEngine bobCrypto2;  // genera una identidad NUEVA, como hacia siempre hasta este fix
+    CryptoEngine bob2;
     LocalStore bobStore2;
-    UnlockResult secondUnlock = bobStore2.unlock(bobUser, password);
-    check(secondUnlock == UnlockResult::LoadedExisting,
+    check(bobStore2.exists(bobUser) &&
+              bobStore2.unlock(bobUser, password) == UnlockResult::LoadedExisting,
          "el segundo unlock de bob debe encontrar el almacen ya creado");
-
-    auto restoredIdentity = bobStore2.loadIdentity();
-    check(restoredIdentity.has_value(), "debe haber una identidad persistida para bob");
-    Identity bobIdentity2(restoredIdentity->ed, restoredIdentity->x);
-    bobCrypto2.restoreIdentity(bobIdentity2, restoredIdentity->signedPrekey,
-                               restoredIdentity->signedPrekeySig);
-
-    for (const std::string& peer : bobStore2.listSessionPeers()) {
-      auto session = bobStore2.loadSession(peer);
-      if (session) bobCrypto2.importSession(peer, *session);
+    auto restored = bobStore2.loadIdentity();
+    auto restoredAccount = bobStore2.loadAccount();
+    check(restored && restoredAccount && restoredAccount->card == account.card &&
+              restoredAccount->token == account.token,
+         "deben haber quedado las claves del dispositivo");
+    bob2.restoreIdentity(Identity(restored->ed, restored->x), restored->signedPrekey,
+                         restored->signedPrekeySig);
+    bob2.setCard(restoredAccount->card);
+    for (const auto& peer : bobStore2.loadPeers()) {
+      bob2.importPeer({peer.username, peer.device}, peer.state);
     }
+    check(bobStore2.loadHistory(aliceUser).size() == 1 && bobStore2.hasMessage("uid-1"),
+         "un mensaje repetido no se guarda dos veces");
 
-    // Check (a): la conversacion YA establecida con alice debe seguir
-    // funcionando -- alice (que nunca "cerro" nada) manda otro mensaje mas
-    // reusando su sesion existente.
-    Bytes aliceMsg2 = aliceCrypto.encryptNext(bobUser, MessagePayload::encodeText("sigues ahi, bob?"));
-    aliceStore.saveSession(bobUser, aliceCrypto.exportSession(bobUser));
-
-    std::string bobGot2 = MessagePayload::decode(bobCrypto2.decryptNext(aliceUser, aliceMsg2)).text;
-    check(bobGot2 == "sigues ahi, bob?",
-         "bob (reiniciado) debe poder seguir descifrando la conversacion existente con alice");
-
+    check(read(bob2.decrypt(alice.address(),
+                            alice.engine.encrypt(bob.address(), text("sigues ahi, bob?")),
+                            nullptr)) == "sigues ahi, bob?",
+         "la conversacion existente debe seguir tras reiniciar");
     std::cout << "[OK]   conversacion_existente_sobrevive_reinicio\n";
 
-    // Check (b): alguien que NUNCA hablo con bob antes debe poder
-    // iniciar una conversacion nueva con el DESPUES del reinicio, usando el
-    // bundle que el servidor tiene guardado desde el registro original --
-    // esto es lo que estaba roto: la identidad de bob quedaba huerfana.
-    CryptoEngine carolCrypto;
-    OutboundFirstMessage carolFirst = carolCrypto.encryptFirst(
-        bobUser, bobBundleAsRegistered, MessagePayload::encodeText("hola bob, soy carol"));
-
-    std::string bobGot3 = MessagePayload::decode(bobCrypto2.decryptFirst(
-                                                      carolUser, carolFirst.senderIdentityPkX25519,
-                                                      carolFirst.senderEphemeralPk,
-                                                      carolFirst.ciphertext,
-                                                      /*usedOneTimePrekey=*/nullptr))
-                             .text;
-    check(bobGot3 == "hola bob, soy carol",
-         "bob (reiniciado) debe poder recibir una conversacion NUEVA usando la identidad "
-         "que el servidor ya tenia registrada");
-
+    // El servidor sigue repartiendo el bundle del registro: tiene que valer.
+    carol.meet(bob);
+    check(read(bob2.decrypt(carol.address(),
+                            carol.engine.encrypt(bob.address(), text("hola bob, soy carol")),
+                            nullptr)) == "hola bob, soy carol",
+         "una conversacion nueva debe funcionar con la identidad ya registrada");
     std::cout << "[OK]   conversacion_nueva_tras_reinicio_con_identidad_estable\n";
+
+    // --- El historial, de un dispositivo a otro ---
+    for (int i = 0; i < 500; ++i) {
+      bobStore2.appendHistoryLine("grupo", 1, bobUser, "linea " + std::to_string(i), false,
+                                  2000 + i, "", "", "g-" + std::to_string(i));
+    }
+    bobStore2.rememberGroupKey("grupo");
+    const auto chunks = bobStore2.exportHistory(1024 * 1024, 8 * 1024);
+    LocalStore other;
+    other.unlock(aliceUser, password);
+    other.appendHistoryLine("grupo", 1, bobUser, "linea 7", false, 2007, "", "", "g-7");
+    for (int round = 0; round < 2; ++round) {
+      for (const Bytes& c : chunks) other.importHistory(c);
+    }
+    const auto lines = other.loadHistory("grupo");
+    check(chunks.size() > 1 && lines.size() == 500 && lines[0].text == "linea 0" &&
+              lines[499].text == "linea 499" && other.loadHistory(aliceUser).size() == 1 &&
+              other.loadKnownGroupKeys().size() == 1,
+         "el historial debe llegar entero, en orden y sin repetir");
+    std::cout << "[OK]   historial_copiado_a_otro_dispositivo\n";
 
   } catch (const std::exception& e) {
     std::cerr << "[FAIL] " << e.what() << "\n";

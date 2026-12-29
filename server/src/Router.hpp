@@ -43,6 +43,16 @@ class Router {
  private:
   void handleRegister(const std::shared_ptr<Session>& session, const templar::proto::Bytes& payload);
   void handleLogin(const std::shared_ptr<Session>& session, const templar::proto::Bytes& payload);
+  void handleLinkRequest(const std::shared_ptr<Session>& session,
+                         const templar::proto::Bytes& payload);
+  void handleLinkApprove(const std::shared_ptr<Session>& session,
+                         const templar::proto::Bytes& payload);
+  void handleLinkReject(const std::shared_ptr<Session>& session,
+                        const templar::proto::Bytes& payload);
+  void handleResetAccount(const std::shared_ptr<Session>& session,
+                          const templar::proto::Bytes& payload);
+  void handleRemoveDevice(const std::shared_ptr<Session>& session,
+                          const templar::proto::Bytes& payload);
   void handleLookupUser(const std::shared_ptr<Session>& session,
                         const templar::proto::Bytes& payload);
   void handleFetchPrekeyBundle(const std::shared_ptr<Session>& session,
@@ -67,8 +77,6 @@ class Router {
                                const templar::proto::Bytes& payload);
   void handleKickFromGroup(const std::shared_ptr<Session>& session,
                            const templar::proto::Bytes& payload);
-  void handleSendGroupMsg(const std::shared_ptr<Session>& session,
-                          const templar::proto::Bytes& payload);
   void handleLeaveGroup(const std::shared_ptr<Session>& session,
                         const templar::proto::Bytes& payload);
 
@@ -127,14 +135,6 @@ class Router {
   void flushGroupInvites(const std::shared_ptr<Session>& session);
   void sendMyGroups(const std::shared_ptr<Session>& session);
 
-  // Comun a handleSendMsg (groupId vacio) y handleSendGroupMsg (groupId no
-  // vacio): encola de forma duradera y empuja en vivo si el destinatario
-  // esta conectado ahora mismo.
-  void relayEncryptedMessage(const std::shared_ptr<Session>& session, const std::string& recipient,
-                             bool isFirst, const templar::proto::Bytes& senderIdentityPkX25519,
-                             const templar::proto::Bytes& senderEphemeralPk,
-                             const templar::proto::Bytes& ciphertext, const std::string& groupId,
-                             const templar::proto::Bytes& usedOneTimePrekeyPub);
 
   void pushGroupInvite(const std::shared_ptr<Session>& session, int64_t inviteId,
                        const std::string& groupId, const std::string& groupName,
@@ -142,10 +142,33 @@ class Router {
 
   // Avisa a los vigilantes de `username`, este o no conectada su app: es el
   // movil quien descarta lo que ya ha enseñado, por el id.
-  void notifyWatchers(const std::string& username, uint8_t kind, int64_t id,
+  // onlyDevice = 0: los de todos sus dispositivos.
+  void notifyWatchers(const std::string& username, uint32_t onlyDevice, uint8_t kind, int64_t id,
                       const std::string& conversationKey, const std::string& sender);
 
-  std::shared_ptr<Session> findOnline(const std::string& username);
+  // Todos los dispositivos conectados de una cuenta.
+  std::vector<std::shared_ptr<Session>> findOnline(const std::string& username);
+  std::shared_ptr<Session> findOnlineDevice(const std::string& username, uint32_t deviceId);
+  void deliverToUser(const std::string& username, templar::proto::MsgType type,
+                     const templar::proto::Bytes& payload, const Session* except = nullptr);
+  void pushDeviceList(const std::string& username);
+  // Le dice que ya no es de la cuenta y corta su conexion y la de su vigilante.
+  void disconnectDevice(const std::string& username, uint32_t deviceId);
+
+  // Dispositivos esperando a que los aprueben. Solo en memoria: si se corta la
+  // conexion hay que volver a empezar.
+  struct LinkRequest {
+    std::string username;
+    std::weak_ptr<Session> session;
+    Database::NewDevice device;  // sin la tarjeta, que la firma quien aprueba
+    templar::proto::Bytes exchangePk;
+    templar::proto::Bytes signingPk;
+    templar::proto::Bytes pendingPayload;  // el LinkPending ya montado
+  };
+  void resolveLink(uint32_t requestId, const std::string& username, uint32_t deviceId);
+  std::mutex linkMutex_;
+  std::map<uint32_t, LinkRequest> linkRequests_;
+  uint32_t nextLinkId_ = 1;
 
   // Avisa a todos los suscriptores vivos de `username` que su estado en
   // linea cambio. Poda de paso las suscripciones cuyo Session ya murio.
@@ -154,12 +177,12 @@ class Router {
   Database& db_;
   BlobStore& blobStore_;
   std::mutex onlineMutex_;
-  std::unordered_map<std::string, std::weak_ptr<Session>> online_;
+  // usuario -> dispositivo -> su conexion.
+  std::unordered_map<std::string, std::map<uint32_t, std::weak_ptr<Session>>> online_;
 
   // usuario -> hash del token -> conexion. Una por token: si el movil vuelve a
   // conectar, la anterior sobra.
-  std::unordered_map<std::string, std::map<templar::proto::Bytes, std::weak_ptr<Session>>>
-      watchers_;
+  std::unordered_map<std::string, std::map<uint32_t, std::weak_ptr<Session>>> watchers_;
 
   // Suscripciones de presencia: solo en memoria, se pierden al desconectar
   // -- no hay ningun concepto de "lista de contactos" persistente en el

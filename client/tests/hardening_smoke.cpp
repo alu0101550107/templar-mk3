@@ -12,6 +12,8 @@
 
 #include "AttachmentLink.hpp"
 #include "CryptoEngine.hpp"
+#include "CryptoHelper.hpp"
+#include "DeviceLink.hpp"
 #include "LocalStore.hpp"
 #include "NetworkManager.hpp"
 
@@ -26,15 +28,6 @@ void check(bool ok, const char* what) {
 }
 
 Bytes bytes(const char* s) { return Bytes(s, s + strlen(s)); }
-
-templar::crypto::PrekeyBundle bundleOf(const CryptoEngine& e) {
-  templar::crypto::PrekeyBundle b{};
-  std::copy_n(e.identity().exchangeKeys().pk, crypto_box_PUBLICKEYBYTES, b.identityPkX25519);
-  std::copy_n(e.identity().signingKeys().pk, crypto_sign_PUBLICKEYBYTES, b.identityPkEd25519);
-  std::copy_n(e.signedPrekey().pk, crypto_box_PUBLICKEYBYTES, b.signedPrekeyPub);
-  b.signedPrekeySig = e.signedPrekeySignature();
-  return b;
-}
 
 template <class F>
 bool throws(F f) {
@@ -59,29 +52,88 @@ void testLinks() {
 }
 
 void testCrypto() {
-  CryptoEngine a, b;
-  auto first = a.encryptFirst("b", bundleOf(b), bytes("uno"));
-  check(b.decryptFirst("a", first.senderIdentityPkX25519, first.senderEphemeralPk,
-                       first.ciphertext, nullptr) == bytes("uno"),
+  TestDevice a("a"), b("b");
+  a.meet(b);
+  const SealedMessage first = a.engine.encrypt(b.address(), bytes("uno"));
+  check(first.first && b.engine.decrypt(a.address(), first, nullptr) == bytes("uno"),
         "primer mensaje");
+  a.engine.decrypt(b.address(), b.engine.encrypt(a.address(), bytes("hola")), nullptr);
 
   // Corrupto en el cuerpo, y con la clave DH de la cabecera cambiada (que es
   // lo que hacia girar el ratchet hacia un estado sin vuelta atras).
-  Bytes good = a.encryptNext("b", bytes("dos"));
-  Bytes body = good, header = good;
-  body.back() ^= 1;
-  header[0] ^= 1;
-  check(throws([&] { b.decryptNext("a", body); }) && throws([&] { b.decryptNext("a", header); }),
+  const SealedMessage good = a.engine.encrypt(b.address(), bytes("dos"));
+  SealedMessage body = good, header = good;
+  body.ciphertext.back() ^= 1;
+  header.ciphertext[0] ^= 1;
+  check(throws([&] { b.engine.decrypt(a.address(), body, nullptr); }) &&
+            throws([&] { b.engine.decrypt(a.address(), header, nullptr); }),
         "mensajes corruptos rechazados");
-  check(b.decryptNext("a", good) == bytes("dos"), "la conversacion sigue tras los corruptos");
+  check(b.engine.decrypt(a.address(), good, nullptr) == bytes("dos"),
+        "la conversacion sigue tras los corruptos");
 
-  Bytes forged = first.ciphertext;
-  forged.back() ^= 1;
-  check(throws([&] {
-          b.decryptFirst("a", first.senderIdentityPkX25519, first.senderEphemeralPk, forged,
-                         nullptr);
-        }) && b.decryptNext("a", a.encryptNext("b", bytes("tres"))) == bytes("tres"),
+  SealedMessage forged = first;
+  forged.ciphertext.back() ^= 1;
+  check(throws([&] { b.engine.decrypt(a.address(), forged, nullptr); }) &&
+            b.engine.decrypt(a.address(), a.engine.encrypt(b.address(), bytes("tres")), nullptr) ==
+                bytes("tres"),
         "un primer mensaje falso no borra la sesion buena");
+
+  // Los dos se escriben a la vez por primera vez.
+  TestDevice c("c"), d("d");
+  c.meet(d);
+  d.meet(c);
+  const SealedMessage fromC = c.engine.encrypt(d.address(), bytes("c1"));
+  const SealedMessage fromD = d.engine.encrypt(c.address(), bytes("d1"));
+  bool ok = c.engine.decrypt(d.address(), fromD, nullptr) == bytes("d1") &&
+            d.engine.decrypt(c.address(), fromC, nullptr) == bytes("c1");
+  for (int i = 0; i < 4 && ok; ++i) {
+    ok = d.engine.decrypt(c.address(), c.engine.encrypt(d.address(), bytes("x")), nullptr) ==
+             bytes("x") &&
+         c.engine.decrypt(d.address(), d.engine.encrypt(c.address(), bytes("y")), nullptr) ==
+             bytes("y");
+  }
+  check(ok, "dos primeros mensajes cruzados: la conversacion sigue");
+}
+
+void testLinking() {
+  using templar::crypto::DeviceCard;
+  TestDevice a("ana");
+  auto parsed = DeviceCard::parse(a.card.serialize());
+  check(parsed && parsed->verify("ana") && !parsed->verify("eva"),
+        "una tarjeta solo vale para su usuario");
+  Bytes tampered = a.card.serialize();
+  tampered[0] ^= 1;
+  check(!DeviceCard::parse(tampered)->verify("ana"), "tarjeta alterada rechazada");
+
+  const std::string code = DeviceLink::newCode();
+  auto link = templar::crypto::generateX25519KeyPair();
+  DeviceLink::Request request;
+  request.username = "ana";
+  request.deviceName = "movil";
+  request.exchangePk = Bytes(32, 1);
+  request.signingPk = Bytes(32, 2);
+  request.linkPk = Bytes(link.pk, link.pk + sizeof(link.pk));
+  request.salt = DeviceLink::newSalt();
+  const Bytes key = DeviceLink::deriveKey(code, request.salt);
+  const Bytes mac = DeviceLink::mac(key, request);
+  std::string typed = " " + code + " ";
+  for (char& ch : typed) ch = ch == '-' ? ' ' : static_cast<char>(tolower(ch));
+  check(DeviceLink::verifyMac(DeviceLink::deriveKey(typed, request.salt), request, mac),
+        "el codigo vale en minusculas y sin guiones");
+  DeviceLink::Request swapped = request;
+  swapped.exchangePk[0] ^= 1;
+  check(!DeviceLink::verifyMac(key, swapped, mac) &&
+            !DeviceLink::verifyMac(DeviceLink::deriveKey("AAAA-AAAA-AAAA", request.salt), request, mac),
+        "codigo equivocado o claves cambiadas por el camino: se nota");
+
+  const Bytes card = a.card.serialize();
+  const auto sealed = DeviceLink::seal(key, request.linkPk, card, bytes("secreto"));
+  const auto opened = DeviceLink::open(key, link, card, sealed);
+  Bytes otherKey = key;
+  otherKey[0] ^= 1;
+  check(opened && *opened == bytes("secreto") && !DeviceLink::open(otherKey, link, card, sealed) &&
+            !DeviceLink::open(key, link, tampered, sealed),
+        "el paquete solo se abre con el codigo y su tarjeta");
 }
 
 void testStore() {
@@ -173,6 +225,7 @@ int main(int argc, char* argv[]) {
   QDir(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation)).removeRecursively();
   testLinks();
   testCrypto();
+  testLinking();
   testStore();
   testCertificate(static_cast<quint16>(atoi(argv[1])));
   return failures == 0 ? 0 : 1;

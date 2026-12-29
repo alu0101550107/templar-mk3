@@ -131,8 +131,23 @@ ApplicationWindow {
         onRejected: controller.rejectCertificate()
     }
 
+    LinkCodeDialog { id: linkCodeDialog }
+    LinkApproveDialog { id: linkApproveDialog }
+
     Connections {
         target: controller
+        function onLinkCodeChanged() {
+            if (controller.linkCode !== "") linkCodeDialog.open()
+            else linkCodeDialog.close()
+        }
+        function onLinkRequestChanged() {
+            const request = controller.linkRequest
+            if (request.id === linkApproveDialog.requestId && linkApproveDialog.visible) return
+            linkApproveDialog.close()
+            linkApproveDialog.requestId = request.id
+            linkApproveDialog.deviceName = request.name
+            if (request.id !== 0) linkApproveDialog.open()
+        }
         // La sesion sobrevive a los cortes de red: solo se vuelve al login al
         // salir de verdad.
         function onLoggedInChanged() {

@@ -36,11 +36,11 @@ directamente -- que una sesion sobreviva a "cerrar y reabrir la app"
 (destruir y reconstruir los objetos, volver a desbloquear desde disco), y
 que un almacen con el esquema viejo se migre sin perder datos.
 
-`client/tests/e2e_smoke.cpp`: SI necesita un servidor real, pero usa
-`NetworkManager`/`CryptoEngine` directamente, sin pasar por `MainWindow` ni
-abrir ninguna ventana. Prueba el flujo completo de red+cripto (registro,
-login, X3DH, varias rondas de Double Ratchet bidireccional) al nivel mas
-bajo posible.
+`client/tests/e2e_smoke.cpp`: SI necesita un servidor real, pero usa `Messenger`
+directamente, sin abrir ninguna ventana. Es la prueba principal de los
+dispositivos: vincular (codigo bueno, malo y rechazo), que todos enseñen lo mismo,
+cortes a mitad de un envio, sesiones estropeadas, tarjetas falsas, quitar un
+dispositivo y empezar de cero.
 
 ```bash
 ./build/server/templar_server 19999 /tmp/test.db &
@@ -64,7 +64,8 @@ un movil: iniciar sesion, quitar la app de recientes y mandarle un mensaje.
 ### 3. GUI real: los mismos widgets que usaria una persona
 
 `client/tests/gui_smoke.cpp`, `client/tests/group_smoke.cpp`,
-`client/tests/reregister_smoke.cpp`.
+`client/tests/reregister_smoke.cpp`, `client/tests/link_smoke.cpp` (vincular con las
+ventanas de verdad).
 
 Estos instancian `MainWindow` de verdad (dos, tipicamente `alice` y `bob`)
 y manejan los widgets reales: `find<QPushButton>(&alice, "sendButton")->click()`,

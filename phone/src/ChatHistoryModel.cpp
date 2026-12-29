@@ -2,29 +2,23 @@
 
 #include <QDateTime>
 #include <QLocale>
-#include <QRegularExpression>
 
 #include "AttachmentLink.hpp"
+#include "ChatText.hpp"
 #include "Language.hpp"
 
 namespace templar::phone {
 
-namespace {
-constexpr qint64 kSameBlockSeconds = 5 * 60;
+using templar::client::continuesBlock;
+using templar::client::urlPattern;
 
+namespace {
 // StyledText junta los espacios seguidos, como HTML.
 QString styledFragment(const QString& plain) {
   QString out = plain.toHtmlEscaped();
   out.replace("  ", " &nbsp;");
   out.replace("\n", "<br>");
   return out;
-}
-
-// Solo http(s) escrito tal cual: lo que se ve es exactamente lo que se abre.
-const QRegularExpression& urlPattern() {
-  static const QRegularExpression url("https?://[^\\s<>\"']*[^\\s<>\"'.,;:!?)\\]]",
-                                      QRegularExpression::CaseInsensitiveOption);
-  return url;
 }
 
 QString styledBody(const QString& text) {
@@ -38,14 +32,6 @@ QString styledBody(const QString& text) {
     last = m.capturedEnd();
   }
   return out + styledFragment(text.mid(last));
-}
-
-bool continuesBlock(const ChatLine& previous, const ChatLine& line) {
-  return line.kind != 0 && previous.kind == line.kind && previous.who == line.who &&
-         line.timestamp - previous.timestamp < kSameBlockSeconds &&
-         line.timestamp >= previous.timestamp &&
-         QDateTime::fromSecsSinceEpoch(previous.timestamp).date() ==
-             QDateTime::fromSecsSinceEpoch(line.timestamp).date();
 }
 }  // namespace
 

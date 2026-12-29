@@ -1,6 +1,7 @@
 add_library(templar_crypto STATIC
   src/Identity.cpp
   src/X3DH.cpp
+  src/Device.cpp
   src/DoubleRatchet.cpp
   src/FileCrypto.cpp
 )

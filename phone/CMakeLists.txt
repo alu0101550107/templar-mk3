@@ -27,6 +27,18 @@ if(POLICY QTP0001)
   qt_policy(SET QTP0001 NEW)
 endif()
 
+# Lo que se comparte con el cliente de escritorio.
+set(TEMPLAR_SHARED_SOURCES
+  ${CMAKE_SOURCE_DIR}/client/src/NetworkManager.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/CryptoEngine.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/DeviceLink.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/LocalStore.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/MessagePayload.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/Messenger.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/OutboundQueue.cpp
+  ${CMAKE_SOURCE_DIR}/client/src/AttachmentLink.cpp
+)
+
 qt6_add_executable(templar_phone
   src/main.cpp
   src/ClientController.cpp
@@ -35,12 +47,7 @@ qt6_add_executable(templar_phone
   src/ConversationListModel.cpp
   src/ChatHistoryModel.cpp
   src/DebugLog.cpp
-  ${CMAKE_SOURCE_DIR}/client/src/NetworkManager.cpp
-  ${CMAKE_SOURCE_DIR}/client/src/CryptoEngine.cpp
-  ${CMAKE_SOURCE_DIR}/client/src/LocalStore.cpp
-  ${CMAKE_SOURCE_DIR}/client/src/MessagePayload.cpp
-  ${CMAKE_SOURCE_DIR}/client/src/OutboundQueue.cpp
-  ${CMAKE_SOURCE_DIR}/client/src/AttachmentLink.cpp
+  ${TEMPLAR_SHARED_SOURCES}
   ${CMAKE_SOURCE_DIR}/client/src/Theme.cpp
   ${CMAKE_SOURCE_DIR}/client/src/Language.cpp
   ${CMAKE_SOURCE_DIR}/client/src/UpdateChecker.cpp
@@ -140,6 +147,8 @@ qt6_add_qml_module(templar_phone
     qml/TemplarMenu.qml
     qml/TemplarScanlines.qml
     qml/ConfirmDialog.qml
+    qml/LinkCodeDialog.qml
+    qml/LinkApproveDialog.qml
     qml/MessageDelegate.qml
     qml/ChatInfoPage.qml
   RESOURCES
@@ -184,12 +193,7 @@ if(NOT ANDROID)
     src/ConversationListModel.cpp
     src/ChatHistoryModel.cpp
     src/DebugLog.cpp
-    ${CMAKE_SOURCE_DIR}/client/src/NetworkManager.cpp
-    ${CMAKE_SOURCE_DIR}/client/src/CryptoEngine.cpp
-    ${CMAKE_SOURCE_DIR}/client/src/LocalStore.cpp
-    ${CMAKE_SOURCE_DIR}/client/src/MessagePayload.cpp
-    ${CMAKE_SOURCE_DIR}/client/src/OutboundQueue.cpp
-    ${CMAKE_SOURCE_DIR}/client/src/AttachmentLink.cpp
+    ${TEMPLAR_SHARED_SOURCES}
     ${CMAKE_SOURCE_DIR}/client/src/Language.cpp
   )
   target_include_directories(templar_phone_smoke PRIVATE src ${CMAKE_SOURCE_DIR}/client/src)

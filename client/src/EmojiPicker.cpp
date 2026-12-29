@@ -1,6 +1,5 @@
 #include "EmojiPicker.hpp"
 
-#include <QFont>
 #include <QFrame>
 #include <QGridLayout>
 #include <QPushButton>
@@ -54,7 +53,7 @@ constexpr int kButtonSize = 40;
 // el stylesheet directamente en cada boton (mas especifico que el de la
 // app) se anula ese padding solo aqui, sin tocar el resto de botones.
 constexpr const char* kButtonStyle =
-    "QPushButton { padding: 0px; border: none; border-radius: 4px; }"
+    "QPushButton { padding: 0px; border: none; font-size: 22px; }"
     "QPushButton:hover:!disabled { background-color: rgba(255, 255, 255, 40); }";
 
 }  // namespace
@@ -74,7 +73,7 @@ EmojiPicker::EmojiPicker(QWidget* parent) : QWidget(parent, Qt::Popup) {
   auto* layout = new QVBoxLayout(this);
   layout->setContentsMargins(4, 4, 4, 4);
   layout->addWidget(tabs);
-  resize(360, 280);
+  resize(400, 320);
 }
 
 QString EmojiPicker::categoryTitle(const char* key) const {
@@ -104,9 +103,6 @@ void EmojiPicker::buildCategory(QTabWidget* tabs, const QString& title, const QS
     button->setFlat(true);
     button->setStyleSheet(kButtonStyle);
     button->setFixedSize(kButtonSize, kButtonSize);
-    QFont font = button->font();
-    font.setPointSize(font.pointSize() + 6);
-    button->setFont(font);
     connect(button, &QPushButton::clicked, this, [this, emoji] { emit emojiSelected(emoji); });
     grid->addWidget(button, i / kColumns, i % kColumns);
   }

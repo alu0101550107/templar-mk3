@@ -3,6 +3,7 @@
 #include <boost/asio.hpp>
 #include <boost/asio/ssl.hpp>
 
+#include <atomic>
 #include <chrono>
 #include <deque>
 #include <fstream>
@@ -39,16 +40,31 @@ class Session : public std::enable_shared_from_this<Session> {
   // sesion ya tiene demasiadas descargas en curso.
   bool sendBlob(std::string blobId, std::ifstream file);
 
-  void setUsername(std::string username) {
+  void setLoggedIn(std::string username, uint32_t deviceId) {
     username_ = std::move(username);
+    deviceId_ = deviceId;
+    linkingUser_.clear();
     parser_.setMaxFrameSize(kMaxFrameLoggedIn);
-    // Login/registro exitosos son las dos unicas llamadas a esto -- cancela
-    // el vigilante de kPreAuthTimeout (ver watchPreAuthTimeout), que ya no
-    // hace falta una vez la sesion esta autenticada.
+    // Cancela el vigilante de kPreAuthTimeout (ver watchPreAuthTimeout), que
+    // ya no hace falta una vez la sesion esta autenticada.
     preAuthTimer_.cancel();
   }
   const std::string& username() const { return username_; }
-  bool isLoggedIn() const { return !username_.empty(); }
+  uint32_t deviceId() const { return deviceId_; }
+  bool isLoggedIn() const { return !username_.empty() && !revoked_; }
+
+  // El dispositivo se ha quitado de la cuenta: deja de poder hacer nada ya, y
+  // la conexion se cierra en cuanto le ha dado tiempo a leer el motivo. Seguro
+  // desde cualquier hilo.
+  void revoke();
+
+  // Contrasena correcta pero dispositivo sin vincular: puede quedarse un rato
+  // esperando a que lo aprueben desde otro.
+  void setLinking(std::string username) {
+    linkingUser_ = std::move(username);
+    preAuthTimer_.expires_after(kLinkTimeout);
+  }
+  const std::string& linkingUser() const { return linkingUser_; }
 
   // Conexion de un vigilante (MsgType::Watch): solo recibe WatchEvent. No
   // cuenta como login, asi que el resto de operaciones la siguen rechazando.
@@ -75,7 +91,7 @@ class Session : public std::enable_shared_from_this<Session> {
   // esto -- deliberadamente NO es un timeout de inactividad general (una
   // sesion ya logueada puede estar en silencio horas de forma legitima,
   // solo recibiendo mensajes push; cortarla rompera la entrega en tiempo
-  // real). Se cancela en cuanto setUsername() confirma un login/registro
+  // real). Se cancela en cuanto setLoggedIn() confirma un login/registro
   // exitoso; si expira antes de eso, cierra el socket a bajo nivel -- el
   // async_read_some bloqueado en run() falla solo y la limpieza normal
   // (onDisconnect, etc.) se dispara igual que cualquier desconexion.
@@ -85,6 +101,7 @@ class Session : public std::enable_shared_from_this<Session> {
   // Los moviles cambian de red sin despedirse: sin esto, cada cambio dejaria
   // una conexion muerta. El vigilante manda un Ping cada pocos minutos.
   static constexpr std::chrono::minutes kWatchIdleTimeout{40};
+  static constexpr std::chrono::minutes kLinkTimeout{10};
 
   // Arranca el siguiente envio de la cola si no hay ya uno en curso. Boost.Asio
   // prohibe tener mas de un async_write() en vuelo a la vez sobre el mismo
@@ -102,10 +119,10 @@ class Session : public std::enable_shared_from_this<Session> {
 
   // Antes del login solo son legitimos Register/Login, de unos cientos de
   // bytes: sin un tope propio, cada conexion anonima podia hacer que se le
-  // reservaran 16 MB. Despues, lo mayor es un mensaje de 1 MB
-  // (kMaxChatMessageBytes en Router.cpp) mas su cabecera.
+  // reservaran 16 MB. Despues, lo mayor es un mensaje para el maximo de
+  // dispositivos (kMaxDevicesPerUser * kMaxCiphertextBytes) mas cabeceras.
   static constexpr uint32_t kMaxFramePreAuth = 64 * 1024;
-  static constexpr uint32_t kMaxFrameLoggedIn = 2 * 1024 * 1024;
+  static constexpr uint32_t kMaxFrameLoggedIn = 3 * 1024 * 1024;
   // Bytes pendientes de enviar a un cliente que no lee. Por encima de lo que
   // puede ocupar un buzon entero (Database::kMaxPendingMailboxBytes).
   static constexpr size_t kMaxQueuedBytes = 24 * 1024 * 1024;
@@ -121,6 +138,9 @@ class Session : public std::enable_shared_from_this<Session> {
   Router& router_;
   templar::proto::FrameParser parser_;
   std::string username_;
+  uint32_t deviceId_ = 0;
+  std::atomic<bool> revoked_ = false;
+  std::string linkingUser_;
   std::string watchedUser_;
   std::string remoteAddress_;
   std::deque<std::shared_ptr<templar::proto::Bytes>> writeQueue_;

@@ -252,7 +252,7 @@ Page {
                 }
                 Label {
                     text: page.peerKey === "" ? qsTr("registro local")
-                        : page.peerKey === controller.username ? qsTr("notas, solo en este movil")
+                        : page.peerKey === controller.username ? qsTr("notas para ti")
                         : page.isGroup ? qsTr("CANAL CIFRADO · %1 miembros").arg(page.memberCount)
                         : qsTr("CANAL CIFRADO · %1").arg(page.peerOnline ? qsTr("en linea") : qsTr("ausente"))
                     font.pixelSize: theme.smallSize

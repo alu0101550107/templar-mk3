@@ -15,6 +15,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QListWidgetItem>
+#include <QMessageBox>
 #include <QPushButton>
 #include <QTest>
 #include <QTextEdit>
@@ -106,7 +107,6 @@ int main(int argc, char* argv[]) {
     for (MainWindow* w : {&alice, &bob}) {
       find<QLineEdit>(w, "hostEdit")->setText("127.0.0.1");
       find<QLineEdit>(w, "portEdit")->setText(port);
-      find<QPushButton>(w, "connectButton")->click();
     }
     QTest::qWait(500);
 
@@ -119,8 +119,6 @@ int main(int argc, char* argv[]) {
     clickWhenEnabled(&bob, "registerButton");
     QTest::qWait(500);
 
-    clickWhenEnabled(&alice, "loginButton");
-    clickWhenEnabled(&bob, "loginButton");
     (void)waitForChatPage(&alice);
     (void)waitForChatPage(&bob);
     QTest::qWait(500);
@@ -224,6 +222,11 @@ int main(int argc, char* argv[]) {
     // --- Bob decide salir del grupo por su cuenta ---
     bobList->setCurrentItem(findConversationItem(bobList, kGroupName));
     QTest::qWait(100);
+    // Pide confirmacion antes de salir.
+    QTimer::singleShot(200, [] {
+      if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+        box->button(QMessageBox::Yes)->click();
+    });
     find<QPushButton>(&bob, "leaveGroupButton")->click();
     QTest::qWait(800);
 
@@ -249,7 +252,6 @@ int main(int argc, char* argv[]) {
     bobReconnected.show();
     find<QLineEdit>(&bobReconnected, "hostEdit")->setText("127.0.0.1");
     find<QLineEdit>(&bobReconnected, "portEdit")->setText(port);
-    find<QPushButton>(&bobReconnected, "connectButton")->click();
     QTest::qWait(500);
 
     find<QLineEdit>(&bobReconnected, "usernameEdit")->setText("grp_bob");

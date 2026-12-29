@@ -32,6 +32,20 @@ enum class PayloadKind : uint8_t {
   // El servidor nunca ve nada de esto, viaja dentro del mismo ciphertext
   // que un mensaje de texto normal.
   TextReply = 5,
+
+  // --- Entre los dispositivos de una misma cuenta ---
+  // Lo que se ha enviado desde otro: str conversacion, u8 esGrupo, u64 cuando,
+  // blob payload original (Text, TextReply o FileBlobPointer).
+  SyncSent = 6,
+  // Un chat leido en otro: str conversacion.
+  SyncRead = 7,
+  // Un trozo del historial, para uno recien vinculado (ver
+  // LocalStore::exportHistory): u8 esElUltimo, blob datos.
+  SyncHistory = 8,
+
+  // No dice nada: solo sirve para empezar una sesion nueva con alguien cuyos
+  // mensajes han dejado de entenderse.
+  Nop = 9,
 };
 
 struct DecodedPayload {
@@ -46,6 +60,11 @@ struct DecodedPayload {
   std::string blobId;         // FileBlobPointer
   Bytes fileKey;               // FileBlobPointer -- templar::crypto::FileKey en crudo
   Bytes fileHeader;            // FileBlobPointer -- templar::crypto::FileHeader en crudo
+  std::string conversation;    // SyncSent, SyncRead
+  bool isGroup = false;        // SyncSent
+  uint64_t sentAt = 0;         // SyncSent
+  Bytes inner;                 // SyncSent, SyncHistory
+  bool last = false;           // SyncHistory
 };
 
 class MessagePayload {
@@ -56,6 +75,11 @@ class MessagePayload {
   static Bytes encodeFileBlobPointer(const std::string& blobId, const std::string& filename,
                                      uint64_t fileSize, const Bytes& fileKey,
                                      const Bytes& fileHeader);
+  static Bytes encodeSyncSent(const std::string& conversation, bool isGroup, uint64_t sentAt,
+                              const Bytes& payload);
+  static Bytes encodeSyncRead(const std::string& conversation);
+  static Bytes encodeSyncHistory(const Bytes& data, bool last);
+  static Bytes encodeNop();
 
   // Lanza std::runtime_error si el payload esta vacio, truncado, o el byte
   // de tipo no se reconoce (mensaje corrupto o forjado).

@@ -8,6 +8,7 @@
 #include <QStandardPaths>
 #include <QString>
 
+#include <algorithm>
 #include <cstring>
 #include <ctime>
 #include <stdexcept>
@@ -68,9 +69,18 @@ std::string columnText(sqlite3_stmt* s, int idx) {
   return std::string(reinterpret_cast<const char*>(txt), len);
 }
 
+void stepDone(sqlite3* db, sqlite3_stmt* s, const char* what) {
+  if (sqlite3_step(s) != SQLITE_DONE) {
+    throw std::runtime_error(std::string("LocalStore: ") + what + " fallo: " + sqlite3_errmsg(db));
+  }
+}
+
 constexpr char kMagic[4] = {'T', 'D', 'R', '1'};
 
 }  // namespace
+
+LocalStore::LocalStore()
+    : dir_(QStandardPaths::writableLocation(QStandardPaths::AppDataLocation).toStdString()) {}
 
 LocalStore::~LocalStore() { lock(); }
 
@@ -79,11 +89,12 @@ void LocalStore::lock() {
     sqlite3_close(db_);
     db_ = nullptr;
   }
+  dirty_ = false;
   sodium_memzero(key_.data(), key_.size());
 }
 
 std::string LocalStore::filePathFor(const std::string& username, bool legacy) const {
-  QString dir = QStandardPaths::writableLocation(QStandardPaths::AppDataLocation);
+  const QString dir = QString::fromStdString(dir_);
   QDir().mkpath(dir);
 
   QString safe;
@@ -124,9 +135,25 @@ void LocalStore::ensureSchema() {
       "  signed_prekey_sk BLOB NOT NULL,"
       "  signed_prekey_sig BLOB NOT NULL"
       ");"
-      "CREATE TABLE IF NOT EXISTS sessions ("
-      "  peer_username TEXT PRIMARY KEY,"
-      "  ratchet_state BLOB NOT NULL"
+      "CREATE TABLE IF NOT EXISTS account ("
+      "  id INTEGER PRIMARY KEY CHECK (id = 1),"
+      "  account_pk BLOB NOT NULL,"
+      "  account_sk BLOB NOT NULL,"
+      "  card BLOB NOT NULL,"
+      "  token BLOB NOT NULL"
+      ");"
+      "CREATE TABLE IF NOT EXISTS contacts ("
+      "  username TEXT PRIMARY KEY,"
+      "  account_pk BLOB NOT NULL"
+      ");"
+      "CREATE TABLE IF NOT EXISTS peers ("
+      "  username TEXT NOT NULL,"
+      "  device INTEGER NOT NULL,"
+      "  state BLOB NOT NULL,"
+      "  PRIMARY KEY (username, device)"
+      ");"
+      "CREATE TABLE IF NOT EXISTS processed_messages ("
+      "  mailbox_id INTEGER PRIMARY KEY"
       ");"
       "CREATE TABLE IF NOT EXISTS history ("
       "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -137,8 +164,10 @@ void LocalStore::ensureSchema() {
       "  created_at INTEGER NOT NULL DEFAULT 0,"
       "  raw_html INTEGER NOT NULL DEFAULT 0,"
       "  reply_to_sender TEXT NOT NULL DEFAULT '',"
-      "  reply_to_text TEXT NOT NULL DEFAULT ''"
+      "  reply_to_text TEXT NOT NULL DEFAULT '',"
+      "  uid TEXT"
       ");"
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_history_uid ON history(uid);"
       "CREATE INDEX IF NOT EXISTS idx_history_conv ON history(conversation_key, id);"
       "CREATE TABLE IF NOT EXISTS unread_counts ("
       "  conversation_key TEXT PRIMARY KEY,"
@@ -150,15 +179,6 @@ void LocalStore::ensureSchema() {
       "CREATE TABLE IF NOT EXISTS one_time_prekeys ("
       "  public_key BLOB PRIMARY KEY,"
       "  secret_key BLOB NOT NULL"
-      ");"
-      "CREATE TABLE IF NOT EXISTS pending_blob_downloads ("
-      "  blob_id TEXT PRIMARY KEY,"
-      "  origin_key TEXT NOT NULL,"
-      "  sender TEXT NOT NULL,"
-      "  filename TEXT NOT NULL,"
-      "  file_size INTEGER NOT NULL,"
-      "  file_key BLOB NOT NULL,"
-      "  file_header BLOB NOT NULL"
       ");"
       "CREATE TABLE IF NOT EXISTS attachments ("
       "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
@@ -175,11 +195,15 @@ void LocalStore::ensureSchema() {
       ");"
       "CREATE INDEX IF NOT EXISTS idx_attachments_conv ON attachments(conversation_key, id);";
 
+  exec(sql);
+}
+
+void LocalStore::exec(const char* sql) {
   char* errMsg = nullptr;
   if (sqlite3_exec(db_, sql, nullptr, nullptr, &errMsg) != SQLITE_OK) {
     std::string err = errMsg ? errMsg : "desconocido";
     sqlite3_free(errMsg);
-    throw std::runtime_error("LocalStore: fallo creando el esquema: " + err);
+    throw std::runtime_error("LocalStore: " + err);
   }
 }
 
@@ -195,6 +219,7 @@ void LocalStore::migrateSchema() {
   bool hasCreatedAtColumn = false;
   bool hasRawHtmlColumn = false;
   bool hasReplyColumns = false;
+  bool hasUidColumn = false;
   {
     Stmt s(db_, "PRAGMA table_info(history);");
     while (sqlite3_step(s) == SQLITE_ROW) {
@@ -204,6 +229,7 @@ void LocalStore::migrateSchema() {
       if (colName == "created_at") hasCreatedAtColumn = true;
       if (colName == "raw_html") hasRawHtmlColumn = true;
       if (colName == "reply_to_sender") hasReplyColumns = true;
+      if (colName == "uid") hasUidColumn = true;
     }
   }
 
@@ -259,7 +285,31 @@ void LocalStore::migrateSchema() {
     }
   }
 
+  if (historyExists && hasKindColumn && !hasUidColumn) {
+    exec("ALTER TABLE history ADD COLUMN uid TEXT;"
+         "UPDATE history SET uid = lower(hex(randomblob(16)));");
+  }
+
   ensureSchema();
+
+  // De antes de que hubiera varios dispositivos: una sesion por usuario.
+  exec("DROP TABLE IF EXISTS sessions;");
+  bool hadPendingDownloads = false;
+  {
+    Stmt s(db_, "PRAGMA table_info(pending_blob_downloads);");
+    hadPendingDownloads = sqlite3_step(s) == SQLITE_ROW;
+  }
+  if (hadPendingDownloads) {
+    exec("INSERT OR IGNORE INTO attachments (conversation_key, own, who, filename, file_size, "
+         "created_at, blob_id, file_key, file_header) SELECT origin_key, 0, sender, filename, "
+         "file_size, 0, blob_id, file_key, file_header FROM pending_blob_downloads;"
+         "DROP TABLE pending_blob_downloads;");
+  }
+}
+
+bool LocalStore::exists(const std::string& username) const {
+  return QFile::exists(QString::fromStdString(filePathFor(username))) ||
+         QFile::exists(QString::fromStdString(filePathFor(username, /*legacy=*/true)));
 }
 
 UnlockResult LocalStore::unlock(const std::string& username, const std::string& password) {
@@ -374,7 +424,38 @@ UnlockResult LocalStore::resetAndUnlock(const std::string& username, const std::
   return unlock(username, password);
 }
 
+void LocalStore::setAsideAndUnlock(const std::string& username, const std::string& password) {
+  lock();
+  const QString path = QString::fromStdString(filePathFor(username));
+  const QString aside = path + ".anterior-" + QString::number(std::time(nullptr));
+  if (QFile::exists(path) && !QFile::rename(path, aside)) {
+    throw std::runtime_error("LocalStore: no se pudo apartar el almacen anterior");
+  }
+  QDir().rename(path + ".mini", aside + ".mini");
+  unlock(username, password);
+}
+
+LocalStore::Batch::~Batch() {
+  if (!open_) return;
+  try {
+    commit();
+  } catch (const std::exception&) {
+    // Se volvera a intentar con el proximo cambio: sigue todo en memoria.
+  }
+}
+
+void LocalStore::Batch::commit() {
+  if (!open_) return;
+  open_ = false;
+  if (--store_.batchDepth_ == 0 && store_.dirty_) store_.writeToDisk();
+}
+
 void LocalStore::persistToDisk() {
+  dirty_ = true;
+  if (batchDepth_ == 0) writeToDisk();
+}
+
+void LocalStore::writeToDisk() {
   if (!db_) return;
 
   sqlite3_int64 size = 0;
@@ -413,9 +494,23 @@ void LocalStore::persistToDisk() {
   if (!out.commit()) {  // falla tambien si fallo cualquiera de los write()
     throw std::runtime_error("LocalStore: no se pudo guardar el almacen local (¿disco lleno?)");
   }
+  dirty_ = false;
 }
 
-void LocalStore::saveIdentity(const PersistedIdentity& identity) {
+void LocalStore::saveDeviceKeys(const PersistedIdentity& identity,
+                                const PersistedAccount& account) {
+  Batch batch(*this);
+  exec("DELETE FROM peers; DELETE FROM one_time_prekeys; DELETE FROM processed_messages;");
+  {
+    Stmt a(db_,
+           "INSERT OR REPLACE INTO account (id, account_pk, account_sk, card, token) "
+           "VALUES (1, ?, ?, ?, ?);");
+    bindBlob(a, 1, account.key.pk, sizeof(account.key.pk));
+    bindBlob(a, 2, account.key.sk, sizeof(account.key.sk));
+    bindBlob(a, 3, account.card.data(), account.card.size());
+    bindBlob(a, 4, account.token.data(), account.token.size());
+    stepDone(db_, a, "saveDeviceKeys");
+  }
   Stmt s(db_,
         "INSERT INTO identity (id, ed25519_pk, ed25519_sk, x25519_pk, x25519_sk, "
         "signed_prekey_pk, signed_prekey_sk, signed_prekey_sig) "
@@ -434,10 +529,42 @@ void LocalStore::saveIdentity(const PersistedIdentity& identity) {
   bindBlob(s, 6, identity.signedPrekey.sk, crypto_box_SECRETKEYBYTES);
   bindBlob(s, 7, identity.signedPrekeySig.data(), identity.signedPrekeySig.size());
 
-  if (sqlite3_step(s) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("LocalStore: saveIdentity fallo: ") + sqlite3_errmsg(db_));
-  }
+  stepDone(db_, s, "saveDeviceKeys");
+  dirty_ = true;
+  batch.commit();
+}
+
+std::optional<PersistedAccount> LocalStore::loadAccount() {
+  Stmt s(db_, "SELECT account_pk, account_sk, card, token FROM account WHERE id = 1;");
+  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
+  PersistedAccount out;
+  columnRaw(s, 0, out.key.pk, sizeof(out.key.pk));
+  columnRaw(s, 1, out.key.sk, sizeof(out.key.sk));
+  out.card = columnBlob(s, 2);
+  out.token = columnBlob(s, 3);
+  return out;
+}
+
+std::optional<Bytes> LocalStore::contactKey(const std::string& username) {
+  Stmt s(db_, "SELECT account_pk FROM contacts WHERE username = ?;");
+  bindText(s, 1, username);
+  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
+  return columnBlob(s, 0);
+}
+
+void LocalStore::setContactKey(const std::string& username, const Bytes& accountPk) {
+  Stmt s(db_, "INSERT OR REPLACE INTO contacts (username, account_pk) VALUES (?, ?);");
+  bindText(s, 1, username);
+  bindBlob(s, 2, accountPk.data(), accountPk.size());
+  stepDone(db_, s, "setContactKey");
   persistToDisk();
+}
+
+std::vector<std::pair<std::string, Bytes>> LocalStore::contactKeys() {
+  Stmt s(db_, "SELECT username, account_pk FROM contacts;");
+  std::vector<std::pair<std::string, Bytes>> out;
+  while (sqlite3_step(s) == SQLITE_ROW) out.emplace_back(columnText(s, 0), columnBlob(s, 1));
+  return out;
 }
 
 std::optional<PersistedIdentity> LocalStore::loadIdentity() {
@@ -457,43 +584,50 @@ std::optional<PersistedIdentity> LocalStore::loadIdentity() {
   return id;
 }
 
-void LocalStore::saveSession(const std::string& peer, const Bytes& ratchetState) {
-  Stmt s(db_,
-        "INSERT INTO sessions (peer_username, ratchet_state) VALUES (?, ?) "
-        "ON CONFLICT(peer_username) DO UPDATE SET ratchet_state=excluded.ratchet_state;");
-  bindText(s, 1, peer);
-  bindBlob(s, 2, ratchetState.data(), ratchetState.size());
-
-  if (sqlite3_step(s) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("LocalStore: saveSession fallo: ") + sqlite3_errmsg(db_));
-  }
+void LocalStore::savePeer(const std::string& username, uint32_t device, const Bytes& state) {
+  Stmt s(db_, "INSERT OR REPLACE INTO peers (username, device, state) VALUES (?, ?, ?);");
+  bindText(s, 1, username);
+  sqlite3_bind_int64(s, 2, device);
+  bindBlob(s, 3, state.data(), state.size());
+  stepDone(db_, s, "savePeer");
   persistToDisk();
 }
 
-std::optional<Bytes> LocalStore::loadSession(const std::string& peer) {
-  Stmt s(db_, "SELECT ratchet_state FROM sessions WHERE peer_username = ?;");
-  bindText(s, 1, peer);
-  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
-  return columnBlob(s, 0);
-}
-
-std::vector<std::string> LocalStore::listSessionPeers() {
-  Stmt s(db_, "SELECT peer_username FROM sessions;");
-  std::vector<std::string> out;
+std::vector<LocalStore::PeerState> LocalStore::loadPeers() {
+  Stmt s(db_, "SELECT username, device, state FROM peers;");
+  std::vector<PeerState> out;
   while (sqlite3_step(s) == SQLITE_ROW) {
-    out.push_back(columnText(s, 0));
+    out.push_back({columnText(s, 0), static_cast<uint32_t>(sqlite3_column_int64(s, 1)),
+                   columnBlob(s, 2)});
   }
   return out;
+}
+
+bool LocalStore::wasProcessed(uint32_t mailboxId) {
+  Stmt s(db_, "SELECT 1 FROM processed_messages WHERE mailbox_id = ?;");
+  sqlite3_bind_int64(s, 1, mailboxId);
+  return sqlite3_step(s) == SQLITE_ROW;
+}
+
+void LocalStore::markProcessed(uint32_t mailboxId) {
+  Stmt s(db_, "INSERT OR IGNORE INTO processed_messages (mailbox_id) VALUES (?);");
+  sqlite3_bind_int64(s, 1, mailboxId);
+  stepDone(db_, s, "markProcessed");
+  // Mas de los que el servidor llega a guardar pendientes para un dispositivo.
+  exec("DELETE FROM processed_messages WHERE mailbox_id <= (SELECT mailbox_id FROM "
+       "processed_messages ORDER BY mailbox_id DESC LIMIT 1 OFFSET 2000);");
+  persistToDisk();
 }
 
 void LocalStore::appendHistoryLine(const std::string& conversationKey, int kind,
                                    const std::string& who, const std::string& text,
                                    bool rawHtml, int64_t createdAt,
                                    const std::string& replyToSender,
-                                   const std::string& replyToText) {
+                                   const std::string& replyToText, const std::string& uid) {
   Stmt s(db_,
-        "INSERT INTO history (conversation_key, kind, who, text, created_at, raw_html, "
-        "reply_to_sender, reply_to_text) VALUES (?, ?, ?, ?, ?, ?, ?, ?);");
+        "INSERT OR IGNORE INTO history (conversation_key, kind, who, text, created_at, raw_html, "
+        "reply_to_sender, reply_to_text, uid) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), lower(hex(randomblob(16)))));");
   bindText(s, 1, conversationKey);
   sqlite3_bind_int(s, 2, kind);
   bindText(s, 3, who);
@@ -502,6 +636,7 @@ void LocalStore::appendHistoryLine(const std::string& conversationKey, int kind,
   sqlite3_bind_int(s, 6, rawHtml ? 1 : 0);
   bindText(s, 7, replyToSender);
   bindText(s, 8, replyToText);
+  bindText(s, 9, uid);
 
   if (sqlite3_step(s) != SQLITE_DONE) {
     throw std::runtime_error(std::string("LocalStore: appendHistoryLine fallo: ") +
@@ -512,8 +647,8 @@ void LocalStore::appendHistoryLine(const std::string& conversationKey, int kind,
 
 std::vector<HistoryLine> LocalStore::loadHistory(const std::string& conversationKey) {
   Stmt s(db_,
-        "SELECT kind, who, text, created_at, raw_html, reply_to_sender, reply_to_text "
-        "FROM history WHERE conversation_key = ? ORDER BY id ASC;");
+        "SELECT kind, who, text, created_at, raw_html, reply_to_sender, reply_to_text, "
+        "COALESCE(uid, '') FROM history WHERE conversation_key = ? ORDER BY created_at, id;");
   bindText(s, 1, conversationKey);
 
   std::vector<HistoryLine> out;
@@ -526,61 +661,16 @@ std::vector<HistoryLine> LocalStore::loadHistory(const std::string& conversation
     line.rawHtml = sqlite3_column_int(s, 4) != 0;
     line.replyToSender = columnText(s, 5);
     line.replyToText = columnText(s, 6);
+    line.uid = columnText(s, 7);
     out.push_back(std::move(line));
   }
   return out;
 }
 
-void LocalStore::savePendingBlobDownload(const PendingBlobDownloadRecord& rec) {
-  Stmt s(db_,
-        "INSERT INTO pending_blob_downloads "
-        "(blob_id, origin_key, sender, filename, file_size, file_key, file_header) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?) "
-        "ON CONFLICT(blob_id) DO UPDATE SET origin_key=excluded.origin_key, "
-        "sender=excluded.sender, filename=excluded.filename, file_size=excluded.file_size, "
-        "file_key=excluded.file_key, file_header=excluded.file_header;");
-  bindText(s, 1, rec.blobId);
-  bindText(s, 2, rec.originKey);
-  bindText(s, 3, rec.sender);
-  bindText(s, 4, rec.filename);
-  sqlite3_bind_int64(s, 5, static_cast<int64_t>(rec.fileSize));
-  bindBlob(s, 6, rec.fileKey.data(), rec.fileKey.size());
-  bindBlob(s, 7, rec.fileHeader.data(), rec.fileHeader.size());
-
-  if (sqlite3_step(s) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("LocalStore: savePendingBlobDownload fallo: ") +
-                             sqlite3_errmsg(db_));
-  }
-  persistToDisk();
-}
-
-void LocalStore::deletePendingBlobDownload(const std::string& blobId) {
-  Stmt s(db_, "DELETE FROM pending_blob_downloads WHERE blob_id = ?;");
-  bindText(s, 1, blobId);
-  if (sqlite3_step(s) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("LocalStore: deletePendingBlobDownload fallo: ") +
-                             sqlite3_errmsg(db_));
-  }
-  persistToDisk();
-}
-
-std::vector<PendingBlobDownloadRecord> LocalStore::loadPendingBlobDownloads() {
-  Stmt s(db_,
-        "SELECT blob_id, origin_key, sender, filename, file_size, file_key, file_header "
-        "FROM pending_blob_downloads;");
-  std::vector<PendingBlobDownloadRecord> out;
-  while (sqlite3_step(s) == SQLITE_ROW) {
-    PendingBlobDownloadRecord rec;
-    rec.blobId = columnText(s, 0);
-    rec.originKey = columnText(s, 1);
-    rec.sender = columnText(s, 2);
-    rec.filename = columnText(s, 3);
-    rec.fileSize = static_cast<uint64_t>(sqlite3_column_int64(s, 4));
-    rec.fileKey = columnBlob(s, 5);
-    rec.fileHeader = columnBlob(s, 6);
-    out.push_back(std::move(rec));
-  }
-  return out;
+bool LocalStore::hasMessage(const std::string& uid) {
+  Stmt s(db_, "SELECT 1 FROM history WHERE uid = ?;");
+  bindText(s, 1, uid);
+  return sqlite3_step(s) == SQLITE_ROW;
 }
 
 namespace {
@@ -666,6 +756,127 @@ void LocalStore::setAttachmentLocalRef(int64_t id, const std::string& localRef) 
                              sqlite3_errmsg(db_));
   }
   persistToDisk();
+}
+
+void LocalStore::setAttachmentBlob(int64_t id, const std::string& blobId, const Bytes& fileKey,
+                                   const Bytes& fileHeader) {
+  Stmt s(db_, "UPDATE attachments SET blob_id = ?, file_key = ?, file_header = ? WHERE id = ?;");
+  bindText(s, 1, blobId);
+  bindBlob(s, 2, fileKey.data(), fileKey.size());
+  bindBlob(s, 3, fileHeader.data(), fileHeader.size());
+  sqlite3_bind_int64(s, 4, id);
+  stepDone(db_, s, "setAttachmentBlob");
+  persistToDisk();
+}
+
+std::vector<Bytes> LocalStore::exportHistory(size_t maxBytes, size_t chunkBytes) {
+  // Cada trozo: u32 n, y n registros {u8 tipo, blob datos}.
+  std::vector<std::pair<uint8_t, Bytes>> records;
+  size_t total = 0;
+  {
+    Stmt s(db_,
+           "SELECT conversation_key, conversation_key IN (SELECT group_id FROM known_groups), "
+           "kind, who, text, created_at, raw_html, reply_to_sender, reply_to_text, uid "
+           "FROM history WHERE conversation_key <> '' AND kind <> 0 AND uid IS NOT NULL "
+           "AND NOT (raw_html = 1 AND text LIKE '%templar-selffile:%') "
+           "ORDER BY created_at DESC, id DESC;");
+    while (sqlite3_step(s) == SQLITE_ROW) {
+      templar::proto::Writer w;
+      w.str(columnText(s, 0));
+      w.u8(static_cast<uint8_t>(sqlite3_column_int(s, 1)));
+      w.u8(static_cast<uint8_t>(sqlite3_column_int(s, 2)));
+      w.str(columnText(s, 3));
+      w.str(columnText(s, 4));
+      w.u64(static_cast<uint64_t>(sqlite3_column_int64(s, 5)));
+      w.u8(static_cast<uint8_t>(sqlite3_column_int(s, 6)));
+      w.str(columnText(s, 7));
+      w.str(columnText(s, 8));
+      w.str(columnText(s, 9));
+      if (w.bytes().size() + 16 > chunkBytes) continue;
+      if (total + w.bytes().size() > maxBytes) break;
+      total += w.bytes().size();
+      records.emplace_back(0, w.take());
+    }
+  }
+  {
+    const std::string sql =
+        std::string(kAttachmentColumns) + "WHERE blob_id IS NOT NULL ORDER BY id DESC LIMIT 2000;";
+    Stmt s(db_, sql.c_str());
+    while (sqlite3_step(s) == SQLITE_ROW) {
+      const AttachmentRecord rec = readAttachment(s);
+      templar::proto::Writer w;
+      w.str(rec.conversationKey);
+      w.u8(rec.own ? 1 : 0);
+      w.str(rec.who);
+      w.str(rec.filename);
+      w.u64(rec.fileSize);
+      w.u64(static_cast<uint64_t>(rec.createdAt));
+      w.str(rec.blobId);
+      w.blob(rec.fileKey);
+      w.blob(rec.fileHeader);
+      records.emplace_back(1, w.take());
+    }
+  }
+  // Primero lo mas antiguo: los adjuntos se listan por orden de llegada.
+  std::reverse(records.begin(), records.end());
+
+  std::vector<Bytes> chunks;
+  size_t i = 0;
+  while (i < records.size()) {
+    templar::proto::Writer body;
+    uint32_t count = 0;
+    while (i < records.size() &&
+           (count == 0 || body.bytes().size() + records[i].second.size() + 16 <= chunkBytes)) {
+      body.u8(records[i].first);
+      body.blob(records[i].second);
+      ++count;
+      ++i;
+    }
+    templar::proto::Writer w;
+    w.u32(count);
+    Bytes chunk = w.take();
+    chunk.insert(chunk.end(), body.bytes().begin(), body.bytes().end());
+    chunks.push_back(std::move(chunk));
+  }
+  return chunks;
+}
+
+void LocalStore::importHistory(const Bytes& chunk) {
+  Batch batch(*this);
+  templar::proto::Reader r(chunk);
+  for (uint32_t n = r.u32(); n > 0; --n) {
+    const uint8_t type = r.u8();
+    const Bytes data = r.blob();
+    templar::proto::Reader d(data);
+    if (type == 0) {
+      const std::string key = d.str();
+      const bool isGroup = d.u8() != 0;
+      const int kind = d.u8();
+      const std::string who = d.str();
+      const std::string text = d.str();
+      const auto createdAt = static_cast<int64_t>(d.u64());
+      const bool rawHtml = d.u8() != 0;
+      const std::string replyToSender = d.str();
+      const std::string replyToText = d.str();
+      const std::string uid = d.str();
+      if (key.empty() || uid.empty()) continue;
+      if (isGroup) rememberGroupKey(key);
+      appendHistoryLine(key, kind, who, text, rawHtml, createdAt, replyToSender, replyToText, uid);
+    } else if (type == 1) {
+      AttachmentRecord rec;
+      rec.conversationKey = d.str();
+      rec.own = d.u8() != 0;
+      rec.who = d.str();
+      rec.filename = d.str();
+      rec.fileSize = d.u64();
+      rec.createdAt = static_cast<int64_t>(d.u64());
+      rec.blobId = d.str();
+      rec.fileKey = d.blob();
+      rec.fileHeader = d.blob();
+      if (!rec.blobId.empty()) addAttachment(rec);
+    }
+  }
+  batch.commit();
 }
 
 void LocalStore::saveThumbnail(int64_t id, const Bytes& image) {
@@ -786,23 +997,18 @@ std::vector<Bytes> LocalStore::listOneTimePrekeyPublics() {
   return out;
 }
 
-std::optional<Bytes> LocalStore::takeOneTimePrekeySecret(const Bytes& publicKey) {
-  Bytes secret;
-  {
-    Stmt s(db_, "SELECT secret_key FROM one_time_prekeys WHERE public_key = ?;");
-    bindBlob(s, 1, publicKey.data(), publicKey.size());
-    if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
-    secret = columnBlob(s, 0);
-  }
+std::optional<Bytes> LocalStore::oneTimePrekeySecret(const Bytes& publicKey) {
+  Stmt s(db_, "SELECT secret_key FROM one_time_prekeys WHERE public_key = ?;");
+  bindBlob(s, 1, publicKey.data(), publicKey.size());
+  if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
+  return columnBlob(s, 0);
+}
 
-  Stmt del(db_, "DELETE FROM one_time_prekeys WHERE public_key = ?;");
-  bindBlob(del, 1, publicKey.data(), publicKey.size());
-  if (sqlite3_step(del) != SQLITE_DONE) {
-    throw std::runtime_error(std::string("LocalStore: takeOneTimePrekeySecret fallo: ") +
-                             sqlite3_errmsg(db_));
-  }
+void LocalStore::deleteOneTimePrekey(const Bytes& publicKey) {
+  Stmt s(db_, "DELETE FROM one_time_prekeys WHERE public_key = ?;");
+  bindBlob(s, 1, publicKey.data(), publicKey.size());
+  stepDone(db_, s, "deleteOneTimePrekey");
   persistToDisk();
-  return secret;
 }
 
 }  // namespace templar::client

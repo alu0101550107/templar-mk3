@@ -53,7 +53,11 @@ Cuando Alice le escribe "hola" a Bob por primera vez:
 7. Ambos guardan la sesion ya establecida (identidad + estado del ratchet)
    cifrada en disco (`LocalStore`, ver [04-cliente.md](04-cliente.md)), asi
    que el siguiente mensaje no repite el paso 1-2: usa directamente
-   `encryptNext`/`decryptNext`.
+   la sesion guardada.
+
+En realidad los pasos 1-6 se repiten por cada **dispositivo**: una cuenta puede
+tener varios, y el mensaje va cifrado aparte para cada uno de los de Bob y para
+los demas de Alice (ver [07-dispositivos.md](07-dispositivos.md)).
 
 Ese es el 90% del proyecto. Todo lo demas (grupos, archivos, presencia,
 busqueda) son variaciones sobre este mismo patron: cifra en el cliente,

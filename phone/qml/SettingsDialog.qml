@@ -110,8 +110,8 @@ Dialog {
 
     // Pide la contraseña antes de activar la huella: BiometricBridge.enable()
     // necesita cifrarla con la clave del Keystore (ver BiometricHelper.java).
-    // El usuario no hace falta pedirlo aqui -- se recuerda ya en claro via
-    // controller.rememberedUsername().
+    // Se comprueba con la de la sesion abierta: una errata se guardaria sin mas
+    // y la huella fallaria siempre al entrar.
     Dialog {
         id: biometricPasswordDialog
         modal: true
@@ -158,7 +158,12 @@ Dialog {
         }
 
         onAccepted: {
-            biometric.enable(biometricPasswordField.text)
+            if (controller.checkPassword(biometricPasswordField.text)) {
+                biometricErrorLabel.text = ""
+                biometric.enable(biometricPasswordField.text, controller.username, controller.serverAddress)
+            } else {
+                biometricErrorLabel.text = qsTr("Esa no es la contraseña de '%1'.").arg(controller.username)
+            }
             biometricPasswordField.text = ""
         }
         onRejected: biometricPasswordField.text = ""
@@ -168,8 +173,18 @@ Dialog {
     Connections {
         target: biometric
         function onEnableFinished(success, errorMessage) {
-            if (!success) biometricErrorLabel.text = errorMessage
+            if (!success && errorMessage !== "CANCELLED") biometricErrorLabel.text = errorMessage
         }
+    }
+
+    ConfirmDialog {
+        id: removeDeviceDialog
+        property int deviceId: 0
+        title: qsTr("Quitar dispositivo")
+        message: qsTr("Se cerrara la sesion en ese dispositivo y dejara de recibir tus mensajes.")
+        confirmText: qsTr("Quitar")
+        tint: "#ff6b6b"
+        onAccepted: controller.removeDevice(deviceId)
     }
 
     // Un unico TemplarColorPicker compartido por las seis filas --
@@ -413,6 +428,64 @@ Dialog {
             }
 
             Label {
+                visible: controller.loggedIn
+                text: qsTr("Dispositivos")
+                color: theme.accent
+                font.bold: true
+                Layout.fillWidth: true
+                Layout.topMargin: 8
+            }
+
+            Repeater {
+                model: controller.devices
+                RowLayout {
+                    id: deviceRow
+                    required property var modelData
+                    Layout.fillWidth: true
+                    ColumnLayout {
+                        spacing: 2
+                        Layout.fillWidth: true
+                        Label {
+                            text: deviceRow.modelData.name
+                            textFormat: Text.PlainText
+                            color: theme.foreground
+                            elide: Text.ElideRight
+                            Layout.fillWidth: true
+                        }
+                        Label {
+                            text: deviceRow.modelData.current ? qsTr("este")
+                                : deviceRow.modelData.online ? qsTr("conectado")
+                                : qsTr("visto el %1").arg(new Date(deviceRow.modelData.lastSeen * 1000)
+                                                              .toLocaleString(Qt.locale(), Locale.ShortFormat))
+                            color: deviceRow.modelData.current || deviceRow.modelData.online
+                                ? theme.accent : theme.systemMessage
+                            font.pixelSize: theme.smallSize
+                            Layout.fillWidth: true
+                        }
+                    }
+                    TemplarButton {
+                        visible: !deviceRow.modelData.current
+                        text: qsTr("Quitar")
+                        tint: "#ff6b6b"
+                        onClicked: {
+                            removeDeviceDialog.deviceId = deviceRow.modelData.id
+                            removeDeviceDialog.detail = deviceRow.modelData.name
+                            removeDeviceDialog.open()
+                        }
+                    }
+                }
+            }
+
+            Label {
+                visible: controller.loggedIn
+                text: qsTr("Para añadir otro, inicia sesion en el con tu usuario y contraseña.")
+                color: theme.systemMessage
+                font.pixelSize: theme.smallSize
+                wrapMode: Text.WordWrap
+                Layout.fillWidth: true
+            }
+
+            Label {
                 text: qsTr("Version")
                 color: theme.accent
                 font.bold: true
@@ -444,12 +517,13 @@ Dialog {
             // escritorio, donde biometric.available siempre es false -- ver
             // BiometricBridge.cpp).
             RowLayout {
-                visible: biometric.available
+                visible: biometric.available && (controller.loggedIn || biometric.enabled)
                 Layout.fillWidth: true
                 Layout.topMargin: 8
 
                 Label {
-                    text: qsTr("Inicio de sesión con huella")
+                    text: biometric.enabled ? qsTr("Inicio de sesión con huella (%1)").arg(biometric.username)
+                                            : qsTr("Inicio de sesión con huella")
                     color: theme.foreground
                     Layout.fillWidth: true
                 }

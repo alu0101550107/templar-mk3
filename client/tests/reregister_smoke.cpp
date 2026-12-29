@@ -61,7 +61,6 @@ void connectRegisterLogin(MainWindow& w, const QString& port, const QString& use
                           const QString& pass) {
   find<QLineEdit>(&w, "hostEdit")->setText("127.0.0.1");
   find<QLineEdit>(&w, "portEdit")->setText(port);
-  find<QPushButton>(&w, "connectButton")->click();
   QTest::qWait(400);
 
   find<QLineEdit>(&w, "usernameEdit")->setText(user);
@@ -69,7 +68,6 @@ void connectRegisterLogin(MainWindow& w, const QString& port, const QString& use
   clickWhenEnabled(&w, "registerButton");
   QTest::qWait(400);
 
-  clickWhenEnabled(&w, "loginButton");
   (void)waitForChatPage(&w);
   QTest::qWait(400);
 }

@@ -10,6 +10,7 @@
 
 #include "LogSafe.hpp"
 #include "Session.hpp"
+#include "templar/crypto/Device.hpp"
 #include "templar/crypto/Identity.hpp"
 
 namespace templar::server {
@@ -18,25 +19,19 @@ using namespace templar::proto;
 
 namespace {
 
-// Un mensaje de chat cifrado real (texto, o un FileBlobPointer -- que es
-// solo un puntero pequeno, el archivo en si va por BlobStore) nunca se
-// acerca a esto -- ver el comentario junto a su uso en handleSendMsg/
-// handleSendGroupMsg.
-constexpr size_t kMaxChatMessageBytes = 1024 * 1024;
-
-// Tope de lo que se vuelca del buzon en un login. Solo puede superarse con
-// un buzon anterior a Database::kMaxPendingMailboxBytes; el resto sigue en
-// la BD y sale en los siguientes logins.
+// Tope de lo que se vuelca del buzon en un login. Por encima de
+// Database::kMaxPendingMailboxBytes: solo es una red de seguridad.
 constexpr size_t kMaxMailboxFlushBytes = 16 * 1024 * 1024;
 
 constexpr size_t kMaxUsernameBytes = 64;
+constexpr size_t kMaxDeviceNameBytes = 64;
 
 constexpr size_t kWatchTokenBytes = 32;
 enum WatchKind : uint8_t { kWatchMessage = 0, kWatchGroupMessage = 1, kWatchInvite = 2 };
 
-// El token es aleatorio de 256 bits: basta un hash rapido para que una copia
-// de la base de datos no sirva para vigilar a nadie.
-Bytes hashWatchToken(const Bytes& token) {
+// Los tokens son aleatorios de 256 bits: basta un hash rapido para que una
+// copia de la base de datos no sirva para usarlos.
+Bytes hashToken(const Bytes& token) {
   Bytes out(crypto_generichash_BYTES);
   crypto_generichash(out.data(), out.size(), token.data(), token.size(), nullptr, 0);
   return out;
@@ -72,6 +67,66 @@ void sendGroupErr(const std::shared_ptr<Session>& session, const std::string& co
   session->deliver(MsgType::GroupErr, w.take());
 }
 
+constexpr const char* kUpdateClient =
+    "Tu version de Templar es demasiado antigua para este servidor. Actualizala.";
+
+// Lee y valida lo que describe a un dispositivo nuevo en Register y
+// ResetAccount. nullopt si algo no cuadra.
+std::optional<Database::NewDevice> readDevice(Reader& r, const std::string& username,
+                                              Bytes& accountPk) {
+  Database::NewDevice device;
+  device.card = r.blob();
+  device.signedPrekeyPub = r.blob();
+  device.signedPrekeySig = r.blob();
+  Bytes token = r.blob();
+  device.name = r.str();
+  auto card = templar::crypto::DeviceCard::parse(device.card);
+  if (!card || !card->verify(username) || token.size() != kDeviceTokenBytes ||
+      device.name.size() > kMaxDeviceNameBytes || hasControlChars(device.name) ||
+      device.signedPrekeyPub.size() != crypto_box_PUBLICKEYBYTES ||
+      device.signedPrekeySig.size() != crypto_sign_BYTES ||
+      !templar::crypto::verify(card->signingPk, device.signedPrekeyPub, device.signedPrekeySig)) {
+    return std::nullopt;
+  }
+  device.tokenHash = hashToken(token);
+  accountPk.assign(std::begin(card->accountPk), std::end(card->accountPk));
+  return device;
+}
+
+Bytes u32Payload(uint32_t value) {
+  Writer w;
+  w.u32(value);
+  return w.take();
+}
+
+Bytes deliverPayload(int64_t mailboxId, const std::string& groupId, const std::string& sender,
+                     uint32_t senderDevice, const Database::Envelope& e, int64_t sentAt) {
+  Writer w;
+  w.u32(static_cast<uint32_t>(mailboxId));
+  w.str(groupId);
+  w.str(sender);
+  w.u32(senderDevice);
+  w.u8(e.isFirst ? 1 : 0);
+  w.blob(e.card);
+  w.blob(e.ephemeralPk);
+  w.blob(e.oneTimePrekey);
+  w.blob(e.ciphertext);
+  w.u64(static_cast<uint64_t>(sentAt));
+  return w.take();
+}
+
+void sendResult(const std::shared_ptr<Session>& session, const Bytes& messageId, SendStatus status,
+                int64_t sentAt, const std::vector<uint32_t>& devices, const std::string& reason) {
+  Writer w;
+  w.blob(messageId);
+  w.u8(static_cast<uint8_t>(status));
+  w.u64(static_cast<uint64_t>(sentAt));
+  w.u32(static_cast<uint32_t>(devices.size()));
+  for (uint32_t id : devices) w.u32(id);
+  w.str(reason);
+  session->deliver(MsgType::SendResult, w.take());
+}
+
 }  // namespace
 
 Router::Router(Database& db, BlobStore& blobStore) : db_(db), blobStore_(blobStore) {
@@ -87,6 +142,24 @@ void Router::handleFrame(const std::shared_ptr<Session>& session, MsgType type,
         break;
       case MsgType::Login:
         handleLogin(session, payload);
+        break;
+      case MsgType::LinkRequest:
+        handleLinkRequest(session, payload);
+        break;
+      case MsgType::LinkApprove:
+        handleLinkApprove(session, payload);
+        break;
+      case MsgType::LinkReject:
+        handleLinkReject(session, payload);
+        break;
+      case MsgType::ResetAccount:
+        handleResetAccount(session, payload);
+        break;
+      case MsgType::ListDevices:
+        if (session->isLoggedIn()) pushDeviceList(session->username());
+        break;
+      case MsgType::RemoveDevice:
+        handleRemoveDevice(session, payload);
         break;
       case MsgType::LookupUser:
         handleLookupUser(session, payload);
@@ -117,9 +190,6 @@ void Router::handleFrame(const std::shared_ptr<Session>& session, MsgType type,
         break;
       case MsgType::KickFromGroup:
         handleKickFromGroup(session, payload);
-        break;
-      case MsgType::SendGroupMsg:
-        handleSendGroupMsg(session, payload);
         break;
       case MsgType::PublishOtpk:
         handlePublishOtpk(session, payload);
@@ -209,25 +279,19 @@ void Router::handleRegister(const std::shared_ptr<Session>& session, const Bytes
   Reader r(payload);
   std::string username = r.str();
   std::string password = r.str();
-  Bytes identityPkX25519 = r.blob();
-  Bytes identityPkEd25519 = r.blob();
-  Bytes signedPrekeyPub = r.blob();
-  Bytes signedPrekeySig = r.blob();
-
-  if (username.empty() || username.size() > kMaxUsernameBytes ||
-      hasControlChars(username) || password.size() < 8 ||
-      identityPkX25519.size() != crypto_box_PUBLICKEYBYTES ||
-      identityPkEd25519.size() != crypto_sign_PUBLICKEYBYTES ||
-      signedPrekeyPub.size() != crypto_box_PUBLICKEYBYTES ||
-      signedPrekeySig.size() != crypto_sign_BYTES) {
-    sendErr(session, MsgType::RegisterErr, "Datos de registro invalidos.");
+  Bytes accountPk;
+  std::optional<Database::NewDevice> device;
+  try {
+    device = readDevice(r, username, accountPk);
+  } catch (const std::exception&) {
+    // Los clientes de antes de los dispositivos mandan otros campos.
+    sendErr(session, MsgType::RegisterErr, kUpdateClient);
     return;
   }
 
-  unsigned char signerPk[crypto_sign_PUBLICKEYBYTES];
-  std::copy(identityPkEd25519.begin(), identityPkEd25519.end(), signerPk);
-  if (!templar::crypto::verify(signerPk, signedPrekeyPub, signedPrekeySig)) {
-    sendErr(session, MsgType::RegisterErr, "La firma de la signed prekey no es valida.");
+  if (username.empty() || username.size() > kMaxUsernameBytes || hasControlChars(username) ||
+      password.size() < 8 || !device) {
+    sendErr(session, MsgType::RegisterErr, "Datos de registro invalidos.");
     return;
   }
 
@@ -242,14 +306,13 @@ void Router::handleRegister(const std::shared_ptr<Session>& session, const Bytes
     return;
   }
 
-  bool created = db_.createUser(username, hashBuf, identityPkX25519, identityPkEd25519,
-                                signedPrekeyPub, signedPrekeySig);
-  if (!created) {
+  auto deviceId = db_.createUser(username, hashBuf, accountPk, *device);
+  if (!deviceId) {
     sendErr(session, MsgType::RegisterErr, "El nombre de usuario ya esta en uso.");
     return;
   }
 
-  session->deliver(MsgType::RegisterOk, {});
+  session->deliver(MsgType::RegisterOk, u32Payload(*deviceId));
 }
 
 bool Router::isLoginLocked(const std::string& ip) {
@@ -286,9 +349,13 @@ void Router::recordLoginSuccess(const std::string& ip) {
 }
 
 void Router::handleLogin(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  if (session->isLoggedIn() || session->isWatching()) return;
+
   Reader r(payload);
   std::string username = r.str();
   std::string password = r.str();
+  const bool oldClient = r.empty();
+  Bytes token = oldClient ? Bytes() : r.blob();
 
   const std::string& ip = session->remoteAddress();
   if (isLoginLocked(ip)) {
@@ -315,17 +382,236 @@ void Router::handleLogin(const std::shared_ptr<Session>& session, const Bytes& p
   }
   recordLoginSuccess(ip);
 
-  session->setUsername(username);
-  {
-    std::lock_guard<std::mutex> lock(onlineMutex_);
-    online_[username] = session;
+  if (oldClient) {
+    sendErr(session, MsgType::LoginErr, kUpdateClient);
+    return;
+  }
+  auto deviceId = token.size() == kDeviceTokenBytes ? db_.findDevice(username, hashToken(token))
+                                                    : std::nullopt;
+  if (!deviceId) {
+    session->setLinking(username);
+    session->deliver(MsgType::LinkRequired,
+                     u32Payload(static_cast<uint32_t>(findOnline(username).size())));
+    return;
   }
 
-  session->deliver(MsgType::LoginOk, {});
+  session->setLoggedIn(username, *deviceId);
+  bool wasOffline;
+  {
+    std::lock_guard<std::mutex> lock(onlineMutex_);
+    auto& devices = online_[username];
+    wasOffline = devices.empty();
+    devices[*deviceId] = session;
+  }
+  db_.touchDevice(*deviceId);
+
+  session->deliver(MsgType::LoginOk, u32Payload(*deviceId));
+  pushDeviceList(username);
   sendMyGroups(session);
   flushGroupInvites(session);
   flushMailbox(session);
-  notifyPresenceSubscribers(username, true);
+  {
+    std::lock_guard<std::mutex> lock(linkMutex_);
+    for (const auto& [_, request] : linkRequests_) {
+      if (request.username == username) {
+        session->deliver(MsgType::LinkPending, request.pendingPayload);
+      }
+    }
+  }
+  if (wasOffline) notifyPresenceSubscribers(username, true);
+}
+
+void Router::handleLinkRequest(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  const std::string username = session->linkingUser();
+  if (username.empty()) return;
+
+  Reader r(payload);
+  LinkRequest request;
+  request.username = username;
+  request.session = session;
+  request.exchangePk = r.blob();
+  request.signingPk = r.blob();
+  request.device.signedPrekeyPub = r.blob();
+  request.device.signedPrekeySig = r.blob();
+  Bytes token = r.blob();
+  request.device.name = r.str();
+  Bytes linkPk = r.blob();
+  Bytes salt = r.blob();
+  Bytes mac = r.blob();
+
+  if (request.exchangePk.size() != crypto_box_PUBLICKEYBYTES ||
+      request.signingPk.size() != crypto_sign_PUBLICKEYBYTES ||
+      request.device.signedPrekeyPub.size() != crypto_box_PUBLICKEYBYTES ||
+      request.device.signedPrekeySig.size() != crypto_sign_BYTES ||
+      !templar::crypto::verify(request.signingPk.data(), request.device.signedPrekeyPub,
+                               request.device.signedPrekeySig) ||
+      token.size() != kDeviceTokenBytes || request.device.name.size() > kMaxDeviceNameBytes ||
+      hasControlChars(request.device.name) || linkPk.size() != crypto_box_PUBLICKEYBYTES ||
+      salt.size() > 64 || mac.size() > 64) {
+    sendErr(session, MsgType::LinkRejected, "Peticion invalida.");
+    return;
+  }
+  request.device.tokenHash = hashToken(token);
+
+  Bytes pending;
+  uint32_t replaced = 0;
+  {
+    std::lock_guard<std::mutex> lock(linkMutex_);
+    // Una por conexion: pedirla otra vez sustituye a la anterior.
+    for (auto it = linkRequests_.begin(); it != linkRequests_.end(); ++it) {
+      if (it->second.session.lock() == session) {
+        replaced = it->first;
+        linkRequests_.erase(it);
+        break;
+      }
+    }
+    uint32_t id = nextLinkId_++;
+    Writer w;
+    w.u32(id);
+    w.str(request.device.name);
+    w.blob(request.exchangePk);
+    w.blob(request.signingPk);
+    w.blob(linkPk);
+    w.blob(salt);
+    w.blob(mac);
+    pending = request.pendingPayload = w.take();
+    linkRequests_[id] = std::move(request);
+  }
+  if (replaced) resolveLink(replaced, username, 0);
+  deliverToUser(username, MsgType::LinkPending, pending);
+}
+
+void Router::resolveLink(uint32_t requestId, const std::string& username, uint32_t deviceId) {
+  Writer w;
+  w.u32(requestId);
+  w.u32(deviceId);
+  deliverToUser(username, MsgType::LinkResolved, w.take());
+}
+
+void Router::handleLinkApprove(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  if (!session->isLoggedIn()) return;
+
+  Reader r(payload);
+  uint32_t requestId = r.u32();
+  Bytes cardBytes = r.blob();
+  Bytes ephemeralPk = r.blob();
+  Bytes package = r.blob();
+
+  LinkRequest request;
+  {
+    std::lock_guard<std::mutex> lock(linkMutex_);
+    auto it = linkRequests_.find(requestId);
+    if (it == linkRequests_.end() || it->second.username != session->username()) return;
+    request = std::move(it->second);
+    linkRequests_.erase(it);
+  }
+
+  auto card = templar::crypto::DeviceCard::parse(cardBytes);
+  auto user = db_.findUser(session->username());
+  auto target = request.session.lock();
+  std::optional<uint32_t> deviceId;
+  std::string reason = "La aprobacion no es valida.";
+  if (target && user && card && card->verify(session->username()) &&
+      std::equal(user->accountPk.begin(), user->accountPk.end(), std::begin(card->accountPk),
+                 std::end(card->accountPk)) &&
+      std::equal(request.exchangePk.begin(), request.exchangePk.end(),
+                 std::begin(card->exchangePk), std::end(card->exchangePk)) &&
+      std::equal(request.signingPk.begin(), request.signingPk.end(), std::begin(card->signingPk),
+                 std::end(card->signingPk))) {
+    request.device.card = cardBytes;
+    deviceId = db_.addDevice(session->username(), request.device);
+    reason = "La cuenta ya tiene el maximo de dispositivos. Quita alguno.";
+  }
+  if (deviceId) {
+    Writer w;
+    w.blob(cardBytes);
+    w.blob(ephemeralPk);
+    w.blob(package);
+    target->deliver(MsgType::LinkApproved, w.take());
+    std::cout << "[Servidor] Dispositivo vinculado a '" << logSafe(session->username()) << "'\n";
+  } else if (target) {
+    sendErr(target, MsgType::LinkRejected, reason);
+  }
+  resolveLink(requestId, session->username(), deviceId.value_or(0));
+  if (deviceId) pushDeviceList(session->username());
+}
+
+void Router::handleLinkReject(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  if (!session->isLoggedIn()) return;
+
+  Reader r(payload);
+  uint32_t requestId = r.u32();
+  std::shared_ptr<Session> target;
+  {
+    std::lock_guard<std::mutex> lock(linkMutex_);
+    auto it = linkRequests_.find(requestId);
+    if (it == linkRequests_.end() || it->second.username != session->username()) return;
+    target = it->second.session.lock();
+    linkRequests_.erase(it);
+  }
+  if (target) sendErr(target, MsgType::LinkRejected, "Se ha rechazado desde otro dispositivo.");
+  resolveLink(requestId, session->username(), 0);
+}
+
+void Router::handleResetAccount(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  const std::string username = session->linkingUser();
+  if (username.empty()) return;
+
+  Reader r(payload);
+  Bytes accountPk;
+  auto device = readDevice(r, username, accountPk);
+  if (!device) {
+    sendErr(session, MsgType::RegisterErr, "Datos invalidos.");
+    return;
+  }
+  auto previous = db_.listDevices(username);
+  uint32_t deviceId = db_.resetAccount(username, accountPk, *device);
+  std::cout << "[Servidor] '" << logSafe(username) << "' empieza con claves nuevas desde "
+            << session->remoteAddress() << "\n";
+  for (const auto& old : previous) disconnectDevice(username, old.id);
+  session->deliver(MsgType::RegisterOk, u32Payload(deviceId));
+}
+
+void Router::handleRemoveDevice(const std::shared_ptr<Session>& session, const Bytes& payload) {
+  if (!session->isLoggedIn()) return;
+
+  Reader r(payload);
+  uint32_t deviceId = r.u32();
+  if (!db_.removeDevice(session->username(), deviceId)) return;
+  disconnectDevice(session->username(), deviceId);
+  pushDeviceList(session->username());
+}
+
+void Router::disconnectDevice(const std::string& username, uint32_t deviceId) {
+  std::shared_ptr<Session> watcher;
+  {
+    std::lock_guard<std::mutex> lock(onlineMutex_);
+    auto it = watchers_.find(username);
+    if (it != watchers_.end()) {
+      auto device = it->second.find(deviceId);
+      if (device != it->second.end()) watcher = device->second.lock();
+    }
+  }
+  // Al reconectar recibira WatchErr y dejara de insistir.
+  if (watcher) watcher->revoke();
+  if (auto target = findOnlineDevice(username, deviceId)) {
+    target->deliver(MsgType::DeviceRemoved, {});
+    target->revoke();
+  }
+}
+
+void Router::pushDeviceList(const std::string& username) {
+  auto devices = db_.listDevices(username);
+  Writer w;
+  w.u32(static_cast<uint32_t>(devices.size()));
+  for (const auto& device : devices) {
+    w.u32(device.id);
+    w.str(device.name);
+    w.u64(static_cast<uint64_t>(device.createdAt));
+    w.u64(static_cast<uint64_t>(device.lastSeen));
+    w.u8(findOnlineDevice(username, device.id) ? 1 : 0);
+  }
+  deliverToUser(username, MsgType::DeviceList, w.take());
 }
 
 void Router::handleLookupUser(const std::shared_ptr<Session>& session, const Bytes& payload) {
@@ -345,24 +631,37 @@ void Router::handleFetchPrekeyBundle(const std::shared_ptr<Session>& session, co
 
   Reader r(payload);
   std::string target = r.str();
+  uint32_t count = r.u32();
+  if (count > kMaxDevicesPerUser) return;
+  std::vector<uint32_t> wanted;
+  for (uint32_t i = 0; i < count; ++i) wanted.push_back(r.u32());
 
-  auto user = db_.findUser(target);
-  if (!user) {
-    sendErr(session, MsgType::PrekeyBundleErr, "Usuario '" + target + "' no encontrado.");
+  if (!db_.findUser(target)) {
+    Writer w;
+    w.str(target);
+    w.str("Usuario '" + target + "' no encontrado.");
+    session->deliver(MsgType::PrekeyBundleErr, w.take());
     return;
   }
 
-  // Se entrega como mucho una one-time prekey por bundle, y se borra al
-  // entregarla -- si no queda ninguna, el iniciador simplemente cae al
-  // modo de 3-DH (ver PrekeyBundle::hasOneTimePrekey en el cliente).
-  std::optional<Bytes> otpk = db_.takeOneTimePrekey(target);
+  auto devices = db_.listDevices(target);
+  std::erase_if(devices, [&](const auto& device) {
+    return device.id == session->deviceId() ||
+           (!wanted.empty() && std::find(wanted.begin(), wanted.end(), device.id) == wanted.end());
+  });
 
   Writer w;
-  w.blob(user->identityPkX25519);
-  w.blob(user->identityPkEd25519);
-  w.blob(user->signedPrekeyPub);
-  w.blob(user->signedPrekeySig);
-  w.blob(otpk.value_or(Bytes()));
+  w.str(target);
+  w.u32(static_cast<uint32_t>(devices.size()));
+  for (const auto& device : devices) {
+    w.u32(device.id);
+    w.blob(device.card);
+    w.blob(device.signedPrekeyPub);
+    w.blob(device.signedPrekeySig);
+    // Si no queda ninguna, el iniciador cae al modo de 3-DH (ver
+    // PrekeyBundle::hasOneTimePrekey en el cliente).
+    w.blob(db_.takeOneTimePrekey(device.id).value_or(Bytes()));
+  }
   session->deliver(MsgType::PrekeyBundle, w.take());
 }
 
@@ -381,119 +680,96 @@ void Router::handlePublishOtpk(const std::shared_ptr<Session>& session, const By
     publicKeys.push_back(std::move(pub));
   }
 
-  db_.addOneTimePrekeys(session->username(), publicKeys);
+  db_.addOneTimePrekeys(session->deviceId(), publicKeys);
 }
 
 void Router::handleSendMsg(const std::shared_ptr<Session>& session, const Bytes& payload) {
   if (!session->isLoggedIn()) return;
 
   Reader r(payload);
-  std::string recipient = r.str();
-  bool isFirst = r.u8() != 0;
-  Bytes senderIdentityPkX25519 = r.blob();
-  Bytes senderEphemeralPk = r.blob();
-  Bytes ciphertext = r.blob();
-  Bytes usedOneTimePrekeyPub = r.blob();
-
-  // Un mensaje de texto cifrado real nunca se acerca a esto -- sin este
-  // limite, alguien podria usar SendMsg como canal alternativo para volcar
-  // hasta 16 MiB (el tope de un frame entero) por mensaje en el buzon de
-  // una victima, sin pasar por BlobStore ni su propio limite de tamano.
-  if (ciphertext.size() > kMaxChatMessageBytes) {
-    sendGroupErr(session, "envio", "Mensaje no enviado: es demasiado largo.");
-    return;
+  Database::OutgoingMessage message;
+  message.messageId = r.blob();
+  message.sender = session->username();
+  message.senderDevice = session->deviceId();
+  message.recipient = r.str();
+  message.groupId = r.str();
+  message.onlyDevice = r.u32();
+  message.quiet = r.u8() != 0;
+  uint32_t count = r.u32();
+  if (message.messageId.size() != kMessageIdBytes || count > kMaxDevicesPerUser) return;
+  size_t biggest = 0;
+  for (uint32_t i = 0; i < count; ++i) {
+    Database::Envelope e;
+    e.deviceId = r.u32();
+    e.isFirst = r.u8() != 0;
+    e.card = r.blob();
+    e.ephemeralPk = r.blob();
+    e.oneTimePrekey = r.blob();
+    e.ciphertext = r.blob();
+    if (e.card.size() > crypto::DeviceCard::kSize ||
+        e.ephemeralPk.size() > crypto_box_PUBLICKEYBYTES ||
+        e.oneTimePrekey.size() > crypto_box_PUBLICKEYBYTES) {
+      return;
+    }
+    biggest = std::max(biggest, e.ciphertext.size());
+    message.envelopes.push_back(std::move(e));
   }
 
-  relayEncryptedMessage(session, recipient, isFirst, senderIdentityPkX25519, senderEphemeralPk,
-                        ciphertext, "", usedOneTimePrekeyPub);
-}
-
-void Router::handleSendGroupMsg(const std::shared_ptr<Session>& session, const Bytes& payload) {
-  if (!session->isLoggedIn()) return;
-
-  Reader r(payload);
-  std::string groupId = r.str();
-  std::string recipient = r.str();
-  bool isFirst = r.u8() != 0;
-  Bytes senderIdentityPkX25519 = r.blob();
-  Bytes senderEphemeralPk = r.blob();
-  Bytes ciphertext = r.blob();
-  Bytes usedOneTimePrekeyPub = r.blob();
-
-  if (ciphertext.size() > kMaxChatMessageBytes) {
-    sendGroupErr(session, "envio", "Mensaje no enviado: es demasiado largo.");
+  auto fail = [&](const std::string& reason) {
+    sendResult(session, message.messageId, SendStatus::Error, 0, {}, reason);
+  };
+  // Sin este limite, alguien podria usar SendMsg como canal alternativo para
+  // volcar megas en el buzon de una victima, sin pasar por BlobStore.
+  if (biggest > kMaxCiphertextBytes) {
+    fail("Mensaje no enviado: es demasiado largo.");
     return;
   }
-
   // Autorizacion server-side: tanto quien manda como el destinatario deben
-  // ser miembros actuales del grupo. El cliente hace un envio (fan-out) por
-  // cada miembro, pero es el servidor quien decide si eso es legitimo.
-  if (!db_.isGroupMember(groupId, session->username())) {
-    std::cerr << "[Router] SendGroupMsg: '" << logSafe(session->username())
-              << "' no es miembro de '" << logSafe(groupId) << "'\n";
-    return;
-  }
-  if (!db_.isGroupMember(groupId, recipient)) {
-    std::cerr << "[Router] SendGroupMsg: destinatario '" << logSafe(recipient)
-              << "' no es miembro de '" << logSafe(groupId) << "'\n";
+  // ser miembros actuales del grupo.
+  if (!message.groupId.empty() && (!db_.isGroupMember(message.groupId, message.sender) ||
+                                   !db_.isGroupMember(message.groupId, message.recipient))) {
+    std::cerr << "[Router] SendMsg: '" << logSafe(message.sender) << "' o '"
+              << logSafe(message.recipient) << "' no es miembro de '" << logSafe(message.groupId)
+              << "'\n";
+    fail("Mensaje NO entregado a '" + message.recipient + "': ya no esta en el grupo.");
     return;
   }
 
-  relayEncryptedMessage(session, recipient, isFirst, senderIdentityPkX25519, senderEphemeralPk,
-                        ciphertext, groupId, usedOneTimePrekeyPub);
-}
-
-void Router::relayEncryptedMessage(const std::shared_ptr<Session>& session,
-                                   const std::string& recipient, bool isFirst,
-                                   const Bytes& senderIdentityPkX25519,
-                                   const Bytes& senderEphemeralPk, const Bytes& ciphertext,
-                                   const std::string& groupId,
-                                   const Bytes& usedOneTimePrekeyPub) {
-  // Un solo valor de "ahora", reusado tanto para lo que se guarda en
-  // `mailbox` como para lo que se manda si el destinatario esta online
-  // ahora mismo -- evita que ambos difieran por los milisegundos que tarda
-  // la consulta a la BD si se leyera el reloj dos veces.
-  int64_t sentAt = static_cast<int64_t>(std::time(nullptr));
-
-  int64_t mailboxId;
-  try {
-    mailboxId = db_.enqueueMessage(recipient, session->username(), isFirst, senderIdentityPkX25519,
-                                   senderEphemeralPk, ciphertext, sentAt, groupId,
-                                   usedOneTimePrekeyPub);
-  } catch (const MailboxFullError& e) {
-    std::cerr << "[Router] " << logSafe(e.what()) << "\n";
-    // Sin este aviso el emisor veia su mensaje como enviado y se perdia.
-    sendGroupErr(session, "envio",
-                 "Mensaje NO entregado a '" + recipient +
-                     "': tiene demasiados mensajes pendientes. Prueba cuando se haya conectado.");
-    return;
-  } catch (const std::exception& e) {
-    std::cerr << "[Router] " << (groupId.empty() ? "SendMsg" : "SendGroupMsg")
-              << " fallo: " << logSafe(e.what()) << "\n";
-    sendGroupErr(session, "envio", "Mensaje NO entregado a '" + recipient + "'.");
-    return;
+  using Status = Database::StoreResult::Status;
+  Database::StoreResult result = db_.storeMessage(message);
+  switch (result.status) {
+    case Status::Stale:
+      sendResult(session, message.messageId, SendStatus::Stale, 0, result.devices, "");
+      return;
+    case Status::MailboxFull:
+      std::cerr << "[Router] Buzon de '" << logSafe(message.recipient) << "' lleno\n";
+      fail("Mensaje NO entregado a '" + message.recipient +
+           "': tiene demasiados mensajes pendientes. Prueba cuando se haya conectado.");
+      return;
+    case Status::Duplicate:
+      sendResult(session, message.messageId, SendStatus::Ok, result.sentAt, {}, "");
+      return;
+    case Status::Stored:
+      break;
   }
 
-  Writer w;
-  w.u32(static_cast<uint32_t>(mailboxId));
-  if (!groupId.empty()) w.str(groupId);
-  w.str(session->username());
-  w.u8(isFirst ? 1 : 0);
-  w.blob(senderIdentityPkX25519);
-  w.blob(senderEphemeralPk);
-  w.blob(ciphertext);
-  w.blob(usedOneTimePrekeyPub);
-  w.u64(static_cast<uint64_t>(sentAt));
-  Bytes deliverPayload = w.take();
-
-  if (auto recipientSession = findOnline(recipient)) {
-    recipientSession->deliver(groupId.empty() ? MsgType::DeliverMsg : MsgType::DeliverGroupMsg,
-                              deliverPayload);
+  // Quien no este conectado lo recibira en su proximo login (flushMailbox).
+  for (size_t i = 0; i < message.envelopes.size(); ++i) {
+    const Database::Envelope& e = message.envelopes[i];
+    if (result.mailboxIds[i] == 0) continue;
+    if (auto device = findOnlineDevice(message.recipient, e.deviceId)) {
+      device->deliver(MsgType::DeliverMsg,
+                      deliverPayload(result.mailboxIds[i], message.groupId, message.sender,
+                                     message.senderDevice, e, result.sentAt));
+    }
+    if (!message.quiet) {
+      const bool group = !message.groupId.empty();
+      notifyWatchers(message.recipient, e.deviceId, group ? kWatchGroupMessage : kWatchMessage,
+                     result.mailboxIds[i], group ? message.groupId : message.sender,
+                     message.sender);
+    }
   }
-  notifyWatchers(recipient, groupId.empty() ? kWatchMessage : kWatchGroupMessage, mailboxId,
-                 groupId.empty() ? session->username() : groupId, session->username());
-  // Si el destinatario no está conectado ahora mismo, el mensaje ya quedó
-  // en `mailbox` y se entregará en su próximo login (flushMailbox).
+  sendResult(session, message.messageId, SendStatus::Ok, result.sentAt, {}, "");
 }
 
 void Router::handleSubscribePresence(const std::shared_ptr<Session>& session, const Bytes& payload) {
@@ -510,8 +786,7 @@ void Router::handleSubscribePresence(const std::shared_ptr<Session>& session, co
     if (targets.size() < kMaxPresenceSubscriptions && targets.insert(target).second) {
       presenceSubscribers_[target][session.get()] = session;
     }
-    auto it = online_.find(target);
-    isOnline = it != online_.end() && it->second.lock() != nullptr;
+    isOnline = online_.contains(target);
   }
 
   Writer w;
@@ -541,26 +816,17 @@ void Router::handleAck(const std::shared_ptr<Session>& session, const Bytes& pay
 
   Reader r(payload);
   uint32_t mailboxId = r.u32();
-  db_.ackMessage(mailboxId, session->username());
+  db_.ackMessage(mailboxId, session->deviceId());
 }
 
 void Router::flushMailbox(const std::shared_ptr<Session>& session) {
   size_t flushed = 0;
-  for (const auto& row : db_.fetchPending(session->username())) {
-    flushed += row.ciphertext.size();
+  for (const auto& row : db_.fetchPending(session->deviceId())) {
+    flushed += row.envelope.ciphertext.size();
     if (flushed > kMaxMailboxFlushBytes) break;
-    Writer w;
-    w.u32(static_cast<uint32_t>(row.id));
-    if (!row.groupId.empty()) w.str(row.groupId);
-    w.str(row.senderUsername);
-    w.u8(row.isFirst ? 1 : 0);
-    w.blob(row.senderIdentityPkX25519);
-    w.blob(row.senderEphemeralPk);
-    w.blob(row.ciphertext);
-    w.blob(row.usedOneTimePrekeyPub);
-    w.u64(static_cast<uint64_t>(row.createdAt));
-    session->deliver(row.groupId.empty() ? MsgType::DeliverMsg : MsgType::DeliverGroupMsg,
-                     w.take());
+    session->deliver(MsgType::DeliverMsg, deliverPayload(row.id, row.groupId, row.sender,
+                                                         row.senderDevice, row.envelope,
+                                                         row.sentAt));
   }
 }
 
@@ -603,16 +869,14 @@ void Router::handleSetWatch(const std::shared_ptr<Session>& session, const Bytes
   bool enable = r.u8() != 0;
   Bytes token = r.blob();
   if (token.size() != kWatchTokenBytes) return;
-  Bytes hash = hashWatchToken(token);
-
   if (enable) {
-    db_.addWatchToken(session->username(), hash);
+    db_.setWatchToken(session->deviceId(), hashToken(token));
   } else {
-    db_.removeWatchToken(session->username(), hash);
+    db_.removeWatchToken(session->deviceId());
     std::lock_guard<std::mutex> lock(onlineMutex_);
     auto it = watchers_.find(session->username());
     if (it != watchers_.end()) {
-      it->second.erase(hash);
+      it->second.erase(session->deviceId());
       if (it->second.empty()) watchers_.erase(it);
     }
   }
@@ -633,8 +897,10 @@ void Router::handleWatch(const std::shared_ptr<Session>& session, const Bytes& p
 
   // Un token caducado no cuenta como login fallido: lo mandaria una y otra vez
   // el movil de alguien legitimo, y fail2ban acabaria bloqueandolo.
-  Bytes hash = token.size() == kWatchTokenBytes ? hashWatchToken(token) : Bytes();
-  if (hash.empty() || !db_.isWatchToken(username, hash)) {
+  auto deviceId = token.size() == kWatchTokenBytes
+                      ? db_.findWatchDevice(username, hashToken(token))
+                      : std::nullopt;
+  if (!deviceId) {
     session->deliver(MsgType::WatchErr, {});
     return;
   }
@@ -642,13 +908,13 @@ void Router::handleWatch(const std::shared_ptr<Session>& session, const Bytes& p
   session->setWatching(username);
   {
     std::lock_guard<std::mutex> lock(onlineMutex_);
-    watchers_[username][hash] = session;
+    watchers_[username][*deviceId] = session;
   }
   session->deliver(MsgType::WatchOk, {});
 
   // Despues de apuntarlo en watchers_: lo que llegue entre medias puede salir
   // dos veces, pero nunca perderse.
-  for (const auto& row : db_.fetchPendingSummaries(username, sinceMessage)) {
+  for (const auto& row : db_.fetchPendingSummaries(*deviceId, sinceMessage)) {
     bool group = !row.groupId.empty();
     session->deliver(MsgType::WatchEvent,
                      watchEvent(group ? kWatchGroupMessage : kWatchMessage, row.id,
@@ -671,14 +937,15 @@ void Router::handlePing(const std::shared_ptr<Session>& session) {
   session->deliver(MsgType::Pong, {});
 }
 
-void Router::notifyWatchers(const std::string& username, uint8_t kind, int64_t id,
+void Router::notifyWatchers(const std::string& username, uint32_t onlyDevice, uint8_t kind, int64_t id,
                             const std::string& conversationKey, const std::string& sender) {
   std::vector<std::shared_ptr<Session>> targets;
   {
     std::lock_guard<std::mutex> lock(onlineMutex_);
     auto it = watchers_.find(username);
     if (it == watchers_.end()) return;
-    for (const auto& [_, weakSession] : it->second) {
+    for (const auto& [deviceId, weakSession] : it->second) {
+      if (onlyDevice != 0 && deviceId != onlyDevice) continue;
       if (auto watcher = weakSession.lock()) targets.push_back(std::move(watcher));
     }
   }
@@ -693,11 +960,30 @@ void Router::notifyWatchers(const std::string& username, uint8_t kind, int64_t i
   for (const auto& watcher : targets) watcher->deliver(MsgType::WatchEvent, payload);
 }
 
-std::shared_ptr<Session> Router::findOnline(const std::string& username) {
+std::vector<std::shared_ptr<Session>> Router::findOnline(const std::string& username) {
+  std::lock_guard<std::mutex> lock(onlineMutex_);
+  std::vector<std::shared_ptr<Session>> out;
+  auto it = online_.find(username);
+  if (it == online_.end()) return out;
+  for (const auto& [_, weakSession] : it->second) {
+    if (auto session = weakSession.lock()) out.push_back(std::move(session));
+  }
+  return out;
+}
+
+std::shared_ptr<Session> Router::findOnlineDevice(const std::string& username, uint32_t deviceId) {
   std::lock_guard<std::mutex> lock(onlineMutex_);
   auto it = online_.find(username);
   if (it == online_.end()) return nullptr;
-  return it->second.lock();
+  auto device = it->second.find(deviceId);
+  return device == it->second.end() ? nullptr : device->second.lock();
+}
+
+void Router::deliverToUser(const std::string& username, MsgType type, const Bytes& payload,
+                           const Session* except) {
+  for (const auto& session : findOnline(username)) {
+    if (session.get() != except) session->deliver(type, payload);
+  }
 }
 
 void Router::handleCreateGroup(const std::shared_ptr<Session>& session, const Bytes& payload) {
@@ -716,6 +1002,9 @@ void Router::handleCreateGroup(const std::shared_ptr<Session>& session, const By
   w.str(groupId);
   w.str(name);
   session->deliver(MsgType::GroupCreated, w.take());
+  for (const auto& other : findOnline(session->username())) {
+    if (other != session) sendMyGroups(other);
+  }
 }
 
 void Router::handleInviteToGroup(const std::shared_ptr<Session>& session, const Bytes& payload) {
@@ -751,11 +1040,11 @@ void Router::handleInviteToGroup(const std::shared_ptr<Session>& session, const 
     return;
   }
 
-  if (auto inviteeSession = findOnline(invitee)) {
+  for (const auto& inviteeSession : findOnline(invitee)) {
     pushGroupInvite(inviteeSession, inviteId, groupId, group->name, session->username());
   }
   // Si esta offline, se le manda al hacer login (flushGroupInvites).
-  notifyWatchers(invitee, kWatchInvite, inviteId, groupId, session->username());
+  notifyWatchers(invitee, 0, kWatchInvite, inviteId, groupId, session->username());
 }
 
 void Router::handleAcceptGroupInvite(const std::shared_ptr<Session>& session, const Bytes& payload) {
@@ -766,6 +1055,8 @@ void Router::handleAcceptGroupInvite(const std::shared_ptr<Session>& session, co
 
   auto groupId = db_.resolveInvite(inviteId, session->username());
   if (!groupId) return;  // invitacion inexistente o de otro usuario -- se ignora
+  deliverToUser(session->username(), MsgType::GroupInviteResolved, u32Payload(inviteId),
+                session.get());
 
   db_.addGroupMember(*groupId, session->username());
 
@@ -773,7 +1064,7 @@ void Router::handleAcceptGroupInvite(const std::shared_ptr<Session>& session, co
   // (solo sabia el id y el nombre por la invitacion) -- se le manda el
   // snapshot completo, igual que al hacer login, para que quede consistente
   // de una sola vez en vez de reconstruirlo a partir de deltas.
-  sendMyGroups(session);
+  for (const auto& own : findOnline(session->username())) sendMyGroups(own);
 
   // Avisa al resto de miembros ya existentes para que refresquen su lista
   // en tiempo real si estan online (el recien llegado tambien esta en esta
@@ -783,9 +1074,7 @@ void Router::handleAcceptGroupInvite(const std::shared_ptr<Session>& session, co
   w.str(session->username());
   Bytes notif = w.take();
   for (const auto& member : db_.listGroupMembers(*groupId)) {
-    if (auto memberSession = findOnline(member)) {
-      memberSession->deliver(MsgType::GroupMemberJoined, notif);
-    }
+    deliverToUser(member, MsgType::GroupMemberJoined, notif);
   }
 }
 
@@ -794,7 +1083,9 @@ void Router::handleRejectGroupInvite(const std::shared_ptr<Session>& session, co
 
   Reader r(payload);
   uint32_t inviteId = r.u32();
-  db_.resolveInvite(inviteId, session->username());  // solo borra, no une al grupo
+  if (!db_.resolveInvite(inviteId, session->username())) return;  // solo borra, no une
+  deliverToUser(session->username(), MsgType::GroupInviteResolved, u32Payload(inviteId),
+                session.get());
 }
 
 void Router::handleKickFromGroup(const std::shared_ptr<Session>& session, const Bytes& payload) {
@@ -833,9 +1124,7 @@ void Router::handleKickFromGroup(const std::shared_ptr<Session>& session, const 
   w.str(target);
   Bytes notif = w.take();
   for (const auto& member : membersBeforeKick) {
-    if (auto memberSession = findOnline(member)) {
-      memberSession->deliver(MsgType::GroupMemberKicked, notif);
-    }
+    deliverToUser(member, MsgType::GroupMemberKicked, notif);
   }
 }
 
@@ -853,6 +1142,9 @@ void Router::handleLeaveGroup(const std::shared_ptr<Session>& session, const Byt
   // saber quien quedaba para poder avisarles.
   std::vector<std::string> membersBefore = db_.listGroupMembers(groupId);
   db_.removeGroupMember(groupId, session->username());
+  for (const auto& other : findOnline(session->username())) {
+    if (other != session) sendMyGroups(other);
+  }
 
   std::vector<std::string> remaining;
   for (const auto& member : membersBefore) {
@@ -880,9 +1172,7 @@ void Router::handleLeaveGroup(const std::shared_ptr<Session>& session, const Byt
   w.str(currentAdmin);
   Bytes notif = w.take();
   for (const auto& member : remaining) {
-    if (auto memberSession = findOnline(member)) {
-      memberSession->deliver(MsgType::GroupMemberLeft, notif);
-    }
+    deliverToUser(member, MsgType::GroupMemberLeft, notif);
   }
   // El que se va no recibe esta notificacion -- ya actualizo su propia UI
   // de inmediato al mandar LeaveGroup, sin esperar al servidor.
@@ -980,15 +1270,34 @@ void Router::onDisconnect(const std::shared_ptr<Session>& session) {
     if (it->second.empty()) watchers_.erase(it);
     return;
   }
-  if (!session->isLoggedIn()) return;
+  if (!session->linkingUser().empty()) {
+    uint32_t abandoned = 0;
+    {
+      std::lock_guard<std::mutex> lock(linkMutex_);
+      for (auto it = linkRequests_.begin(); it != linkRequests_.end(); ++it) {
+        if (it->second.session.lock() != session) continue;
+        abandoned = it->first;
+        linkRequests_.erase(it);
+        break;
+      }
+    }
+    if (abandoned) resolveLink(abandoned, session->linkingUser(), 0);
+    return;
+  }
+  // No isLoggedIn(): a un dispositivo quitado tambien hay que darlo de baja.
+  if (session->username().empty()) return;
 
   bool wentOffline = false;
   {
     std::lock_guard<std::mutex> lock(onlineMutex_);
     auto it = online_.find(session->username());
-    if (it != online_.end() && it->second.lock() == session) {
-      online_.erase(it);
-      wentOffline = true;
+    if (it != online_.end()) {
+      auto device = it->second.find(session->deviceId());
+      if (device != it->second.end() && device->second.lock() == session) it->second.erase(device);
+      if (it->second.empty()) {
+        online_.erase(it);
+        wentOffline = true;
+      }
     }
 
     auto targets = presenceTargets_.find(session.get());
@@ -1005,6 +1314,12 @@ void Router::onDisconnect(const std::shared_ptr<Session>& session) {
   // Si el usuario ya volvio a entrar por otra conexion (reconexion tras un
   // corte), la vieja muere mas tarde y no debe marcarlo como desconectado.
   if (wentOffline) notifyPresenceSubscribers(session->username(), false);
+  try {
+    db_.touchDevice(session->deviceId());
+    pushDeviceList(session->username());
+  } catch (const std::exception& e) {
+    std::cerr << "[Router] onDisconnect: " << logSafe(e.what()) << "\n";
+  }
 }
 
 }  // namespace templar::server

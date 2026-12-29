@@ -14,24 +14,37 @@ find_package(Qt6 QUIET COMPONENTS LinguistTools)
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(SQLITE3 REQUIRED IMPORTED_TARGET sqlite3)
 
-add_executable(templar_client
-  src/main.cpp
+# Sin interfaz: red, cifrado y almacen. Lo mismo que usa el cliente movil.
+set(TEMPLAR_CORE_SOURCES
   src/NetworkManager.cpp
   src/CryptoEngine.cpp
+  src/DeviceLink.cpp
+  src/LocalStore.cpp
   src/MessagePayload.cpp
-  src/MainWindow.cpp
+  src/Messenger.cpp
   src/OutboundQueue.cpp
+)
+set(TEMPLAR_CLIENT_SOURCES
+  ${TEMPLAR_CORE_SOURCES}
+  src/MainWindow.cpp
   src/AttachmentLink.cpp
+  src/ChatView.cpp
+  src/ConversationList.cpp
   src/EmojiPicker.cpp
   src/BackgroundWidget.cpp
-  src/LocalStore.cpp
   src/Theme.cpp
   src/Language.cpp
   src/UpdateChecker.cpp
   src/SettingsDialog.cpp
+  src/LinkDialogs.cpp
   src/CreateGroupDialog.cpp
   src/NewChatDialog.cpp
   resources/templar.qrc
+)
+
+add_executable(templar_client
+  src/main.cpp
+  ${TEMPLAR_CLIENT_SOURCES}
 )
 # Version compilada en el binario -- ver UpdateChecker.cpp y el
 # project(... VERSION x.y.z) del CMakeLists.txt raiz.
@@ -77,13 +90,11 @@ else()
     "reconfigura para incluirla.")
 endif()
 
-# Prueba de integracion de extremo a extremo (Fase 1): requiere un
+# Todo lo que hay debajo de la interfaz, con varios dispositivos: requiere un
 # templar_server real corriendo, ver client/tests/e2e_smoke.cpp.
 add_executable(templar_e2e_smoke
   tests/e2e_smoke.cpp
-  src/NetworkManager.cpp
-  src/CryptoEngine.cpp
-  src/MessagePayload.cpp
+  ${TEMPLAR_CORE_SOURCES}
 )
 target_include_directories(templar_e2e_smoke PRIVATE src)
 target_link_libraries(templar_e2e_smoke PRIVATE
@@ -91,6 +102,7 @@ target_link_libraries(templar_e2e_smoke PRIVATE
   templar_crypto
   Qt6::Core
   Qt6::Network
+  PkgConfig::SQLITE3
 )
 
 # Prueba de que identidad/sesiones/historial sobreviven a cerrar y reabrir
@@ -129,22 +141,7 @@ target_link_libraries(templar_migration_smoke PRIVATE
 # se salta la capa de UI. Ver client/tests/gui_smoke.cpp.
 add_executable(templar_gui_smoke
   tests/gui_smoke.cpp
-  src/NetworkManager.cpp
-  src/CryptoEngine.cpp
-  src/MessagePayload.cpp
-  src/MainWindow.cpp
-  src/OutboundQueue.cpp
-  src/AttachmentLink.cpp
-  src/EmojiPicker.cpp
-  src/BackgroundWidget.cpp
-  src/LocalStore.cpp
-  src/Theme.cpp
-  src/Language.cpp
-  src/UpdateChecker.cpp
-  src/SettingsDialog.cpp
-  src/CreateGroupDialog.cpp
-  src/NewChatDialog.cpp
-  resources/templar.qrc
+  ${TEMPLAR_CLIENT_SOURCES}
 )
 target_include_directories(templar_gui_smoke PRIVATE src)
 target_link_libraries(templar_gui_smoke PRIVATE
@@ -161,22 +158,7 @@ target_link_libraries(templar_gui_smoke PRIVATE
 # client/tests/reregister_smoke.cpp. Requiere DOS templar_server.
 add_executable(templar_reregister_smoke
   tests/reregister_smoke.cpp
-  src/NetworkManager.cpp
-  src/CryptoEngine.cpp
-  src/MessagePayload.cpp
-  src/MainWindow.cpp
-  src/OutboundQueue.cpp
-  src/AttachmentLink.cpp
-  src/EmojiPicker.cpp
-  src/BackgroundWidget.cpp
-  src/LocalStore.cpp
-  src/Theme.cpp
-  src/Language.cpp
-  src/UpdateChecker.cpp
-  src/SettingsDialog.cpp
-  src/CreateGroupDialog.cpp
-  src/NewChatDialog.cpp
-  resources/templar.qrc
+  ${TEMPLAR_CLIENT_SOURCES}
 )
 target_include_directories(templar_reregister_smoke PRIVATE src)
 target_link_libraries(templar_reregister_smoke PRIVATE
@@ -193,25 +175,26 @@ target_link_libraries(templar_reregister_smoke PRIVATE
 # expulsion -- ver client/tests/group_smoke.cpp.
 add_executable(templar_group_smoke
   tests/group_smoke.cpp
-  src/NetworkManager.cpp
-  src/CryptoEngine.cpp
-  src/MessagePayload.cpp
-  src/MainWindow.cpp
-  src/OutboundQueue.cpp
-  src/AttachmentLink.cpp
-  src/EmojiPicker.cpp
-  src/BackgroundWidget.cpp
-  src/LocalStore.cpp
-  src/Theme.cpp
-  src/Language.cpp
-  src/UpdateChecker.cpp
-  src/SettingsDialog.cpp
-  src/CreateGroupDialog.cpp
-  src/NewChatDialog.cpp
-  resources/templar.qrc
+  ${TEMPLAR_CLIENT_SOURCES}
 )
 target_include_directories(templar_group_smoke PRIVATE src)
 target_link_libraries(templar_group_smoke PRIVATE
+  templar_common
+  templar_crypto
+  Qt6::Widgets
+  Qt6::Network
+  Qt6::Test
+  PkgConfig::SQLITE3
+)
+
+# Vincular un segundo dispositivo via GUI real -- ver
+# client/tests/link_smoke.cpp. Requiere un templar_server.
+add_executable(templar_link_smoke
+  tests/link_smoke.cpp
+  ${TEMPLAR_CLIENT_SOURCES}
+)
+target_include_directories(templar_link_smoke PRIVATE src)
+target_link_libraries(templar_link_smoke PRIVATE
   templar_common
   templar_crypto
   Qt6::Widgets
@@ -226,6 +209,7 @@ add_executable(templar_hardening_smoke
   tests/hardening_smoke.cpp
   src/AttachmentLink.cpp
   src/CryptoEngine.cpp
+  src/DeviceLink.cpp
   src/LocalStore.cpp
   src/NetworkManager.cpp
 )

@@ -21,6 +21,7 @@
 #include <QMessageBox>
 #include <QMouseEvent>
 #include <QPainter>
+#include <QPalette>
 #include <QPixmap>
 #include <QProgressBar>
 #include <QPushButton>
@@ -28,6 +29,7 @@
 #include <QSplitter>
 #include <QStackedWidget>
 #include <QStandardPaths>
+#include <QStyle>
 #include <QTextEdit>
 #include <QTimer>
 #include <QUrl>
@@ -37,39 +39,46 @@
 
 #include "AttachmentLink.hpp"
 #include "BackgroundWidget.hpp"
+#include "ChatText.hpp"
+#include "ChatView.hpp"
+#include "ConversationList.hpp"
 #include "CreateGroupDialog.hpp"
 #include "NewChatDialog.hpp"
 #include "EmojiPicker.hpp"
 #include "Language.hpp"
+#include "LinkDialogs.hpp"
 #include "SettingsDialog.hpp"
 #include "templar/Wire.hpp"
 
 namespace {
+constexpr int kHeaderHeight = 58;
+
 const QPixmap& logoPixmap() {
   static const QPixmap pixmap(":/great_helmet_logo.png");
   return pixmap;
 }
 
-// Fragmento a guardar/mostrar cuando se cita un mensaje al responder --
-// recortado aqui, al construir la cita, para no ir arrastrando mensajes
-// enteros (posiblemente muy largos) dentro de cada respuesta.
-constexpr int kQuoteMaxChars = 80;
-QString truncatedForQuote(const QString& text) {
-  QString oneLine = text;
-  oneLine.replace('\n', ' ');
-  if (oneLine.size() <= kQuoteMaxChars) return oneLine;
-  return oneLine.left(kQuoteMaxChars) + "…";
+// Los roles que Theme::toQss() sabe pintar.
+template <typename W>
+W* styled(W* widget, const char* property, const QVariant& value) {
+  widget->setProperty(property, value);
+  return widget;
+}
+QFrame* rule() {
+  auto* line = styled(new QFrame(), "role", "rule");
+  line->setFixedHeight(1);
+  return line;
 }
 }  // namespace
 
 namespace templar::client {
 
 using namespace templar::proto;
-using templar::crypto::PrekeyBundle;
 
 MainWindow::MainWindow(QWidget* parent) : QWidget(parent) {
   setWindowTitle("Templar mk3");  // nombre de marca, no se traduce
-  resize(800, 560);
+  resize(980, 660);
+  setMinimumSize(640, 420);
 
   stack_ = new QStackedWidget();
   loginPage_ = buildLoginPage();
@@ -78,25 +87,30 @@ MainWindow::MainWindow(QWidget* parent) : QWidget(parent) {
   stack_->addWidget(chatPage_);
   stack_->setCurrentWidget(loginPage_);
 
-  statusLabel_ = new QLabel(tr("Desconectado."));
-  updateBanner_ = new QLabel();
+  statusLabel_ = styled(new QLabel(tr("Desconectado.")), "role", "dim");
+  updateBanner_ = styled(new QLabel(), "role", "dim");
   updateBanner_->setObjectName("updateBanner");
   updateBanner_->setTextFormat(Qt::RichText);
   updateBanner_->setOpenExternalLinks(true);
   updateBanner_->setVisible(false);
-  settingsButton_ = new QPushButton(tr("⚙ Ajustes"));
-  closeButton_ = new QPushButton("✕");
+  settingsButton_ = styled(new QPushButton(tr("≡ Ajustes")), "flat", true);
+  closeButton_ = styled(new QPushButton("✕"), "flat", true);
   closeButton_->setObjectName("closeButton");
   closeButton_->setToolTip(tr("Cerrar (sigue en la bandeja del sistema)"));
 
   auto* bottomRow = new QHBoxLayout();
+  bottomRow->setContentsMargins(12, 2, 4, 2);
+  bottomRow->setSpacing(12);
   bottomRow->addWidget(statusLabel_, /*stretch=*/1);
   bottomRow->addWidget(updateBanner_);
   bottomRow->addWidget(settingsButton_);
   bottomRow->addWidget(closeButton_);
 
   auto* layout = new QVBoxLayout(this);
+  layout->setContentsMargins(0, 0, 0, 0);
+  layout->setSpacing(0);
   layout->addWidget(stack_, /*stretch=*/1);
+  layout->addWidget(rule());
   layout->addLayout(bottomRow);
 
   // El log de sistema es una "conversacion" mas en la barra lateral, pero
@@ -105,12 +119,12 @@ MainWindow::MainWindow(QWidget* parent) : QWidget(parent) {
   ensureConversationListed(kSystemKey, tr("Sistema"));
   conversationList_->setCurrentRow(0);
 
-  setConnectedUiState(false);
   setLoggedInUiState(false);
 
-  connect(connectButton_, &QPushButton::clicked, this, &MainWindow::onConnectClicked);
   connect(registerButton_, &QPushButton::clicked, this, &MainWindow::onRegisterClicked);
   connect(loginButton_, &QPushButton::clicked, this, &MainWindow::onLoginClicked);
+  connect(passwordEdit_, &QLineEdit::returnPressed, this, &MainWindow::onLoginClicked);
+  connect(usernameEdit_, &QLineEdit::returnPressed, passwordEdit_, qOverload<>(&QWidget::setFocus));
   connect(disconnectButton_, &QPushButton::clicked, this, &MainWindow::onDisconnectClicked);
   connect(sendButton_, &QPushButton::clicked, this, &MainWindow::onSendClicked);
   connect(messageEdit_, &QLineEdit::returnPressed, this, &MainWindow::onSendClicked);
@@ -145,34 +159,47 @@ MainWindow::MainWindow(QWidget* parent) : QWidget(parent) {
   connect(&net_, &NetworkManager::certificateNeedsTrust, this,
           &MainWindow::onCertificateNeedsTrust);
 
-  outbox_.onSent = [this](const OutboundMessage& m) {
-    if (!m.ownLineText.isEmpty()) {
-      logChat(m.peer, LineKind::Own, QString::fromStdString(myUsername_), m.ownLineText,
-              /*rawHtml=*/false, /*persistText=*/QString(), /*timestamp=*/0, m.replyToSender,
-              m.replyToText);
+  connect(&messenger_, &Messenger::registered, this, &MainWindow::onRegistered);
+  connect(&messenger_, &Messenger::loggedIn, this, &MainWindow::onLoggedIn);
+  connect(&messenger_, &Messenger::authFailed, this, &MainWindow::onAuthFailed);
+  connect(&messenger_, &Messenger::linkRequired, this, &MainWindow::onLinkRequired);
+  connect(&messenger_, &Messenger::linkPending, this, &MainWindow::onLinkPending);
+  connect(&messenger_, &Messenger::linkResolved, this, [this](quint32 requestId, bool linked) {
+    auto it = approveDialogs_.find(requestId);
+    if (it != approveDialogs_.end()) {
+      if (it->second) it->second->deleteLater();
+      approveDialogs_.erase(it);
     }
-    trySaveSession(m.peer);
-  };
-  outbox_.onFailed = [this](const OutboundMessage& m, OutboundQueue::Failure failure,
-                            const QString& detail) {
-    const QString peer = QString::fromStdString(m.peer);
-    switch (failure) {
-      case OutboundQueue::Failure::BadSignature:
-        logSystem(tr("El bundle de '%1' tiene una firma invalida -- posible intermediario. "
-                     "Mensaje NO enviado.")
-                      .arg(peer));
-        break;
-      case OutboundQueue::Failure::BadBundle:
-        logSystem(tr("Bundle de prekeys con tamano invalido, se descarta."));
-        break;
-      case OutboundQueue::Failure::ServerError:
-        logSystem(tr("No se pudo iniciar conversacion: %1").arg(detail));
-        break;
-      case OutboundQueue::Failure::CryptoError:
-        logSystem(tr("No se pudo cifrar un mensaje para '%1': %2").arg(peer, detail));
-        break;
+    if (linked) logSystem(tr("Se ha vinculado un dispositivo nuevo a tu cuenta."));
+  });
+  connect(&messenger_, &Messenger::deviceRemoved, this, [this] {
+    net_.disconnectFromServer();
+    setLoginError(tr("Este dispositivo se ha desvinculado de la cuenta."));
+  });
+  connect(&messenger_, &Messenger::messageReady, this, &MainWindow::onMessage);
+  connect(&messenger_, &Messenger::sendFailed, this, &MainWindow::onSendFailed);
+  connect(&messenger_, &Messenger::readElsewhere, this,
+          [this](const std::string& key) { clearUnread(key, /*tell=*/false); });
+  connect(&messenger_, &Messenger::historyImported, this, [this] {
+    loadHistoryFromStore(/*includeSystem=*/false);
+    logSystem(tr("Historial copiado desde tu otro dispositivo."));
+  });
+  connect(&messenger_, &Messenger::contactKeyChanged, this, [this](const std::string& user) {
+    const QString text =
+        tr("Las claves de %1 han cambiado: ha empezado de cero en otro dispositivo, o alguien se "
+           "hace pasar por esa persona. Confirmalo por otro medio antes de contar nada delicado.")
+            .arg(QString::fromStdString(user));
+    if (listedKeys_.count(user)) {
+      logChat(user, LineKind::System, QString(), text);
+    } else {
+      logSystem(text);
     }
-  };
+  });
+  connect(&messenger_, &Messenger::undecryptable, this,
+          [this](const std::string& sender, const QString& detail) {
+            logSystem(tr("No se pudo descifrar un mensaje de '%1': %2")
+                          .arg(QString::fromStdString(sender), detail));
+          });
 
   fileSendTimer_ = new QTimer(this);
   connect(fileSendTimer_, &QTimer::timeout, this, &MainWindow::sendNextFileChunk);
@@ -205,6 +232,7 @@ MainWindow::~MainWindow() {
   // que corrompe el heap. Desconectar todas las senales de net_ antes de
   // que empiece la destruccion evita que eso pueda pasar.
   net_.disconnect();
+  messenger_.disconnect();
 }
 
 // --- Bandeja del sistema ---
@@ -253,7 +281,8 @@ void MainWindow::closeEvent(QCloseEvent* event) {
 bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
   if (watched == chatView_->viewport() && event->type() == QEvent::MouseButtonRelease) {
     auto* mouseEvent = static_cast<QMouseEvent*>(event);
-    if (mouseEvent->button() == Qt::LeftButton) {
+    // Con texto seleccionado se estaba copiando, no pulsando un enlace.
+    if (mouseEvent->button() == Qt::LeftButton && !chatView_->textCursor().hasSelection()) {
       QString anchor = chatView_->anchorAt(mouseEvent->pos());
       static const QString kDownloadPrefix = "templar-download:";
       static const QString kSelfFilePrefix = "templar-selffile:";
@@ -268,6 +297,11 @@ bool MainWindow::eventFilter(QObject* watched, QEvent* event) {
         if (!QDesktopServices::openUrl(QUrl::fromLocalFile(path))) {
           logSystem(tr("No se pudo abrir el archivo: ") + path);
         }
+        return true;
+      }
+      const QUrl url(anchor);
+      if (url.scheme() == "http" || url.scheme() == "https") {
+        QDesktopServices::openUrl(url);
         return true;
       }
       if (anchor.startsWith(kReplyPrefix)) {
@@ -319,15 +353,13 @@ QWidget* MainWindow::buildLoginPage() {
   hostEdit_->setObjectName("hostEdit");
   portEdit_ = new QLineEdit(rememberedPort);
   portEdit_->setObjectName("portEdit");
-  connectButton_ = new QPushButton(tr("Conectar"));
-  connectButton_->setObjectName("connectButton");
+  portEdit_->setFixedWidth(90);
+  hostEdit_->setPlaceholderText(tr("servidor"));
+  portEdit_->setPlaceholderText(tr("puerto"));
 
   auto* connRow = new QHBoxLayout();
-  connRow->addWidget(new QLabel(tr("Servidor:")));
-  connRow->addWidget(hostEdit_);
-  connRow->addWidget(new QLabel(tr("Puerto:")));
+  connRow->addWidget(hostEdit_, /*stretch=*/1);
   connRow->addWidget(portEdit_);
-  connRow->addWidget(connectButton_);
 
   usernameEdit_ = new QLineEdit(QSettings().value("lastUsername").toString());
   usernameEdit_->setObjectName("usernameEdit");
@@ -338,17 +370,15 @@ QWidget* MainWindow::buildLoginPage() {
   passwordEdit_->setEchoMode(QLineEdit::Password);
   registerButton_ = new QPushButton(tr("Registrarse"));
   registerButton_->setObjectName("registerButton");
-  loginButton_ = new QPushButton(tr("Iniciar sesion"));
+  loginButton_ = styled(new QPushButton(tr("Iniciar sesion")), "filled", true);
   loginButton_->setObjectName("loginButton");
 
   auto* authRow = new QHBoxLayout();
-  authRow->addWidget(usernameEdit_);
-  authRow->addWidget(passwordEdit_);
   authRow->addWidget(registerButton_);
   authRow->addWidget(loginButton_);
 
-  loginErrorLabel_ = new QLabel();
-  loginErrorLabel_->setStyleSheet("color: #ff6b6b; font-weight: bold;");
+  loginErrorLabel_ = styled(new QLabel(), "role", "error");
+  loginErrorLabel_->setTextFormat(Qt::PlainText);
   loginErrorLabel_->setWordWrap(true);
   loginErrorLabel_->setAlignment(Qt::AlignCenter);
   loginErrorLabel_->setVisible(false);
@@ -356,47 +386,67 @@ QWidget* MainWindow::buildLoginPage() {
   loginBackground_ = new BackgroundWidget();
   loginBackground_->setBackgroundPixmap(logoPixmap(), /*blurRadius=*/20.0, /*opacity=*/0.28);
 
+  auto* title = styled(new QLabel("T E M P L A R"), "role", "title");
+  title->setAlignment(Qt::AlignCenter);
+
+  auto* column = new QWidget();
+  column->setObjectName("loginColumn");
+  column->setFixedWidth(440);
+  auto* columnLayout = new QVBoxLayout(column);
+  columnLayout->setSpacing(14);
+  columnLayout->addWidget(title);
+  columnLayout->addSpacing(18);
+  columnLayout->addLayout(connRow);
+  columnLayout->addWidget(usernameEdit_);
+  columnLayout->addWidget(passwordEdit_);
+  columnLayout->addLayout(authRow);
+  columnLayout->addWidget(loginErrorLabel_);
+
   auto* pageLayout = new QVBoxLayout(loginBackground_);
-  pageLayout->addStretch(1);
-  pageLayout->addLayout(connRow);
-  pageLayout->addLayout(authRow);
-  pageLayout->addWidget(loginErrorLabel_);
   pageLayout->addStretch(2);
+  pageLayout->addWidget(column, 0, Qt::AlignHCenter);
+  pageLayout->addStretch(3);
   return loginBackground_;
 }
 
 QWidget* MainWindow::buildChatPage() {
-  connectedAsLabel_ = new QLabel();
+  connectedAsLabel_ = styled(new QLabel(), "role", "heading");
+  connectedAsLabel_->setTextFormat(Qt::PlainText);
   // U+23FB (simbolo de apagado) de la fuente de iconos empaquetada, igual que
   // el boton de cerrar sesion del movil. El font-family va en la hoja de
   // estilo del propio boton porque la global (QWidget { font-family }) pisa
   // cualquier setFont().
-  disconnectButton_ = new QPushButton(QString::fromUtf8("\xE2\x8F\xBB"));
+  disconnectButton_ = styled(new QPushButton(QString::fromUtf8("\xE2\x8F\xBB")), "flat", true);
   disconnectButton_->setObjectName("disconnectButton");
-  disconnectButton_->setStyleSheet("QPushButton { font-family: \"Templar Icons\"; font-size: 16px; padding: 0px 12px; }");
-  disconnectButton_->setToolTip(tr("Desconectar"));
-  searchToggleButton_ = new QPushButton("🔎");
+  disconnectButton_->setStyleSheet("QPushButton { font-family: \"Templar Icons\"; font-size: 18px; padding: 0px 12px; }");
+  disconnectButton_->setToolTip(tr("Cerrar sesion"));
+  searchToggleButton_ = styled(new QPushButton("\uE001"), "flat", true);  // lupa -- ver build_icon_font.py
+  searchToggleButton_->setStyleSheet("QPushButton { font-family: \"Templar Icons\"; font-size: 18px; padding: 0px 12px; }");
   searchToggleButton_->setObjectName("searchToggleButton");
   searchToggleButton_->setToolTip(tr("Buscar en esta conversacion"));
 
   auto* topRow = new QHBoxLayout();
+  topRow->setContentsMargins(12, 0, 0, 0);
   topRow->addWidget(connectedAsLabel_, /*stretch=*/1);
-  topRow->addWidget(searchToggleButton_);
   topRow->addWidget(disconnectButton_);
 
   conversationList_ = new QListWidget();
   conversationList_->setObjectName("conversationList");
-  newChatButton_ = new QPushButton(tr("+ Nuevo chat"));
+  conversationList_->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+  conversationList_->setMouseTracking(true);
+  conversationDelegate_ = new ConversationDelegate(conversationList_);
+  conversationList_->setItemDelegate(conversationDelegate_);
+  newChatButton_ = new QPushButton(tr("Nuevo chat"));
   newChatButton_->setObjectName("newChatButton");
 
-  createGroupButton_ = new QPushButton(tr("+ Nuevo grupo"));
+  createGroupButton_ = new QPushButton(tr("Nuevo grupo"));
   createGroupButton_->setObjectName("createGroupButton");
 
   // Panel de invitaciones pendientes: nada de dialogo modal que pueda
   // interrumpir al usuario en mitad de otra cosa -- se queda aqui, en la
   // propia ventana, hasta que decida mirarlo. Oculto por defecto, solo se
   // muestra mientras inviteList_ tenga algo (ver updateInvitePanelVisibility).
-  inviteLabel_ = new QLabel(tr("Invitaciones pendientes"));
+  inviteLabel_ = styled(new QLabel(tr("Invitaciones pendientes")), "role", "heading");
   inviteLabel_->setObjectName("inviteLabel");
   inviteLabel_->setVisible(false);
   inviteList_ = new QListWidget();
@@ -414,22 +464,35 @@ QWidget* MainWindow::buildChatPage() {
   inviteButtonsRow->addWidget(acceptInviteButton_);
   inviteButtonsRow->addWidget(rejectInviteButton_);
 
-  auto* sidebarLayout = new QVBoxLayout();
-  sidebarLayout->addWidget(new QLabel(tr("Conversaciones")));
-  sidebarLayout->addWidget(conversationList_, /*stretch=*/1);
-  sidebarLayout->addWidget(newChatButton_);
-  sidebarLayout->addWidget(createGroupButton_);
-  sidebarLayout->addWidget(inviteLabel_);
-  sidebarLayout->addWidget(inviteList_);
-  sidebarLayout->addLayout(inviteButtonsRow);
-  auto* sidebarWidget = new QWidget();
-  sidebarWidget->setLayout(sidebarLayout);
+  auto* newButtonsRow = new QHBoxLayout();
+  newButtonsRow->addWidget(newChatButton_, 1);
+  newButtonsRow->addWidget(createGroupButton_, 1);
 
-  chatView_ = new QTextEdit();
+  auto* sidebarFooter = new QVBoxLayout();
+  sidebarFooter->setContentsMargins(8, 8, 8, 8);
+  sidebarFooter->addWidget(inviteLabel_);
+  sidebarFooter->addWidget(inviteList_);
+  sidebarFooter->addLayout(inviteButtonsRow);
+  sidebarFooter->addLayout(newButtonsRow);
+
+  auto* sidebarWidget = new QWidget();
+  sidebarWidget->setObjectName("sidebar");
+  sidebarWidget->setMinimumWidth(240);
+  auto* sidebarLayout = new QVBoxLayout(sidebarWidget);
+  sidebarLayout->setContentsMargins(0, 0, 0, 0);
+  sidebarLayout->setSpacing(0);
+  auto* sidebarHeader = new QWidget();
+  sidebarHeader->setObjectName("chatHeader");
+  sidebarHeader->setFixedHeight(kHeaderHeight);
+  sidebarHeader->setLayout(topRow);
+  sidebarLayout->addWidget(sidebarHeader);
+  sidebarLayout->addWidget(rule());
+  sidebarLayout->addWidget(conversationList_, /*stretch=*/1);
+  sidebarLayout->addWidget(rule());
+  sidebarLayout->addLayout(sidebarFooter);
+
+  chatView_ = new ChatView();
   chatView_->setObjectName("chatView");
-  chatView_->setReadOnly(true);
-  chatView_->setFrameStyle(QFrame::NoFrame);
-  chatView_->viewport()->setAutoFillBackground(false);
   // QTextEdit (a diferencia de QTextBrowser) no tiene una senal
   // anchorClicked propia -- se detecta el click a mano en eventFilter().
   chatView_->viewport()->installEventFilter(this);
@@ -437,18 +500,19 @@ QWidget* MainWindow::buildChatPage() {
   searchEdit_ = new QLineEdit();
   searchEdit_->setObjectName("searchEdit");
   searchEdit_->setPlaceholderText(tr("Buscar en esta conversacion..."));
-  searchPrevButton_ = new QPushButton("↑");
+  searchPrevButton_ = styled(new QPushButton("↑"), "flat", true);
   searchPrevButton_->setObjectName("searchPrevButton");
   searchPrevButton_->setToolTip(tr("Coincidencia anterior"));
-  searchNextButton_ = new QPushButton("↓");
+  searchNextButton_ = styled(new QPushButton("↓"), "flat", true);
   searchNextButton_->setObjectName("searchNextButton");
   searchNextButton_->setToolTip(tr("Coincidencia siguiente"));
-  searchCountLabel_ = new QLabel();
+  searchCountLabel_ = styled(new QLabel(), "role", "dim");
   searchCountLabel_->setObjectName("searchCountLabel");
-  searchCloseButton_ = new QPushButton("✕");
+  searchCloseButton_ = styled(new QPushButton("✕"), "flat", true);
   searchCloseButton_->setObjectName("searchCloseButton");
 
   auto* searchRow = new QHBoxLayout();
+  searchRow->setContentsMargins(0, 0, 0, 0);
   searchRow->addWidget(searchEdit_, /*stretch=*/1);
   searchRow->addWidget(searchCountLabel_);
   searchRow->addWidget(searchPrevButton_);
@@ -459,9 +523,12 @@ QWidget* MainWindow::buildChatPage() {
   searchBarWidget_->setLayout(searchRow);
   searchBarWidget_->setVisible(false);
 
-  groupInfoLabel_ = new QLabel();
+  chatTitleLabel_ = styled(new QLabel(), "role", "peer");
+  chatTitleLabel_->setObjectName("chatTitleLabel");
+  chatTitleLabel_->setTextFormat(Qt::PlainText);
+  groupInfoLabel_ = styled(new QLabel(), "role", "dim");
   groupInfoLabel_->setObjectName("groupInfoLabel");
-  groupInfoLabel_->setVisible(false);
+  groupInfoLabel_->setTextFormat(Qt::PlainText);
   addMemberButton_ = new QPushButton(tr("Anadir miembro..."));
   addMemberButton_->setObjectName("addMemberButton");
   addMemberButton_->setVisible(false);
@@ -472,18 +539,31 @@ QWidget* MainWindow::buildChatPage() {
   leaveGroupButton_->setObjectName("leaveGroupButton");
   leaveGroupButton_->setVisible(false);
 
-  auto* groupHeaderRow = new QHBoxLayout();
-  groupHeaderRow->addWidget(groupInfoLabel_, /*stretch=*/1);
+  auto* titleColumn = new QVBoxLayout();
+  titleColumn->setSpacing(2);
+  titleColumn->addStretch(1);
+  titleColumn->addWidget(chatTitleLabel_);
+  titleColumn->addWidget(groupInfoLabel_);
+  titleColumn->addStretch(1);
+  auto* chatHeader = new QWidget();
+  chatHeader->setObjectName("chatHeader");
+  chatHeader->setFixedHeight(kHeaderHeight);
+  auto* groupHeaderRow = new QHBoxLayout(chatHeader);
+  groupHeaderRow->setContentsMargins(14, 0, 6, 0);
+  groupHeaderRow->addLayout(titleColumn, /*stretch=*/1);
   groupHeaderRow->addWidget(addMemberButton_);
   groupHeaderRow->addWidget(kickButton_);
   groupHeaderRow->addWidget(leaveGroupButton_);
+  groupHeaderRow->addWidget(searchToggleButton_);
 
-  replyBarLabel_ = new QLabel();
+  replyBarLabel_ = styled(new QLabel(), "role", "dim");
+  replyBarLabel_->setTextFormat(Qt::PlainText);
   replyBarLabel_->setObjectName("replyBarLabel");
   replyBarLabel_->setWordWrap(true);
-  replyBarCloseButton_ = new QPushButton("✕");
+  replyBarCloseButton_ = styled(new QPushButton("✕"), "flat", true);
   replyBarCloseButton_->setObjectName("replyBarCloseButton");
   auto* replyBarRow = new QHBoxLayout();
+  replyBarRow->setContentsMargins(0, 0, 0, 0);
   replyBarRow->addWidget(replyBarLabel_, /*stretch=*/1);
   replyBarRow->addWidget(replyBarCloseButton_);
   replyBarWidget_ = new QWidget();
@@ -494,18 +574,26 @@ QWidget* MainWindow::buildChatPage() {
   messageEdit_ = new QLineEdit();
   messageEdit_->setObjectName("messageEdit");
   messageEdit_->setPlaceholderText(tr("mensaje..."));
-  emojiButton_ = new QPushButton("😀");
+  auto* prompt = new QLabel(">");
+  composer_ = new QFrame();
+  composer_->setObjectName("composer");
+  auto* composerRow = new QHBoxLayout(composer_);
+  composerRow->setContentsMargins(11, 1, 1, 1);
+  composerRow->setSpacing(8);
+  composerRow->addWidget(prompt);
+  composerRow->addWidget(messageEdit_, /*stretch=*/1);
+  emojiButton_ = new QPushButton("☺");
   emojiButton_->setObjectName("emojiButton");
   emojiButton_->setToolTip(tr("Insertar emoji"));
-  attachButton_ = new QPushButton("📎");
+  attachButton_ = new QPushButton("+");
   attachButton_->setObjectName("attachButton");
   attachButton_->setToolTip(tr("Enviar archivo"));
   // U+27A4 (flecha solida) en vez del texto "Enviar" -- de la fuente
   // empaquetada en el binario (ver client/resources/icons/NOTICE.md), asi
   // que se ve igual independientemente de que fuentes tenga el sistema.
-  sendButton_ = new QPushButton(QString::fromUtf8("\xE2\x9E\xA4"));
+  sendButton_ = styled(new QPushButton(QString::fromUtf8("\xE2\x9E\xA4")), "filled", true);
   sendButton_->setObjectName("sendButton");
-  sendButton_->setFont(QFont("Templar Icons"));
+  sendButton_->setStyleSheet("QPushButton { font-family: \"Templar Icons\"; }");
   sendButton_->setToolTip(tr("Enviar"));
   // Mas ancho que emojiButton_/attachButton_ -- es el boton que se pulsa mas
   // a menudo al escribir, conviene que el area clicable sea comoda. El alto
@@ -514,12 +602,13 @@ QWidget* MainWindow::buildChatPage() {
   sendButton_->setMinimumWidth(64);
 
   auto* sendRow = new QHBoxLayout();
-  sendRow->addWidget(messageEdit_, /*stretch=*/1);
+  sendRow->addWidget(composer_, /*stretch=*/1);
   sendRow->addWidget(emojiButton_);
   sendRow->addWidget(attachButton_);
   sendRow->addWidget(sendButton_);
 
-  transferLabel_ = new QLabel();
+  transferLabel_ = styled(new QLabel(), "role", "dim");
+  transferLabel_->setTextFormat(Qt::PlainText);
   transferLabel_->setObjectName("transferLabel");
   transferLabel_->setVisible(false);
   transferProgress_ = new QProgressBar();
@@ -531,15 +620,21 @@ QWidget* MainWindow::buildChatPage() {
   transferRow->addWidget(transferLabel_);
   transferRow->addWidget(transferProgress_, /*stretch=*/1);
 
+  auto* chatBody = new QVBoxLayout();
+  chatBody->setContentsMargins(10, 8, 10, 10);
+  chatBody->addWidget(searchBarWidget_);
+  chatBody->addWidget(chatView_, /*stretch=*/1);
+  chatBody->addLayout(transferRow);
+  chatBody->addWidget(replyBarWidget_);
+  chatBody->addLayout(sendRow);
   auto* chatLayout = new QVBoxLayout();
-  chatLayout->addLayout(groupHeaderRow);
-  chatLayout->addWidget(searchBarWidget_);
-  chatLayout->addWidget(chatView_, /*stretch=*/1);
-  chatLayout->addLayout(transferRow);
-  chatLayout->addWidget(replyBarWidget_);
-  chatLayout->addLayout(sendRow);
+  chatLayout->setContentsMargins(0, 0, 0, 0);
+  chatLayout->setSpacing(0);
+  chatLayout->addWidget(chatHeader);
+  chatLayout->addWidget(rule());
+  chatLayout->addLayout(chatBody, /*stretch=*/1);
   chatBackground_ = new BackgroundWidget();
-  chatBackground_->setBackgroundPixmap(logoPixmap(), /*blurRadius=*/24.0, /*opacity=*/0.12);
+  chatBackground_->setBackgroundPixmap(logoPixmap(), /*blurRadius=*/24.0, /*opacity=*/0.07);
   chatBackground_->setLayout(chatLayout);
 
   auto* splitter = new QSplitter();
@@ -547,115 +642,26 @@ QWidget* MainWindow::buildChatPage() {
   splitter->addWidget(chatBackground_);
   splitter->setStretchFactor(0, 0);
   splitter->setStretchFactor(1, 1);
-  splitter->setSizes({200, 600});
+  splitter->setSizes({300, 680});
+  splitter->setHandleWidth(1);
+  splitter->setChildrenCollapsible(false);
 
-  auto* page = new QWidget();
-  auto* pageLayout = new QVBoxLayout(page);
-  pageLayout->addLayout(topRow);
-  pageLayout->addWidget(splitter, /*stretch=*/1);
-  return page;
+  return splitter;
 }
 
 // --- Tema visual ---
-
-QString MainWindow::formatLine(const ChatLine& line) const {
-  // timestamp == 0 significa "desconocido" (mensaje guardado antes de que el
-  // historial tuviera hora, ver LocalStore::migrateSchema) -- se omite el
-  // prefijo en vez de inventarse una hora falsa.
-  QString timePrefix;
-  if (line.timestamp > 0) {
-    QString hhmm = QDateTime::fromSecsSinceEpoch(line.timestamp).toString("HH:mm");
-    timePrefix = "<span style='color:" + theme_.systemMessage.name() + ";'>[" + hhmm + "] </span>";
-  }
-
-  // Preserva saltos de linea reales (p.ej. de un mensaje pegado con varias
-  // lineas) como <br> en vez de dejar que el HTML los colapse en un espacio.
-  // Excepto para rawHtml=true (el enlace "Descargar" de un
-  // FileBlobPointer): ese HTML lo generamos nosotros mismos a proposito,
-  // escaparlo lo dejaria inutil.
-  // El HTML guardado tampoco se usa tal cual: ver AttachmentLink.
-  const auto attachment =
-      line.rawHtml ? AttachmentLink::parse(line.text) : std::optional<AttachmentLink>();
-  QString body = attachment ? attachment->toHtml() : line.text.toHtmlEscaped();
-  if (!attachment) body.replace(QLatin1String("\n"), QLatin1String("<br>"));
-
-  // Cita del mensaje al que se responde, si lo hay -- bloque con borde
-  // izquierdo por encima del cuerpo (mismo patron visual que WhatsApp).
-  // line.replyToSender/Text ya vienen escapados desde el receptor (ver
-  // MessagePayload::TextReply, texto que llega de otra persona), pero se
-  // escapan igualmente aqui por si acaso -- nunca hay que confiar en texto
-  // ajeno al renderizarlo como HTML.
-  if (!line.replyToText.isEmpty()) {
-    body = "<div style='border-left: 3px solid " + theme_.accent.name() +
-          "; padding-left: 6px; margin-bottom: 2px; color: " + theme_.systemMessage.name() +
-          ";'><b>" + line.replyToSender.toHtmlEscaped() + ":</b> " +
-          line.replyToText.toHtmlEscaped() + "</div>" + body;
-  }
-
-  // Icono para responder -- solo en mensajes de texto propios/del
-  // interlocutor (no en el log de sistema, ni en un rawHtml como el
-  // enlace de descarga: no tiene sentido citar ninguno de los dos). El
-  // enlace lleva la cita YA HECHA (remitente + fragmento recortado) en vez
-  // de un id, mismo criterio "autocontenido" que el payload -- ver
-  // eventFilter.
-  QString replyIcon;
-  if (line.kind != LineKind::System && !line.rawHtml) {
-    QString anchor = "templar-reply:" + QString::fromLatin1(QUrl::toPercentEncoding(line.who)) +
-                     "|" +
-                     QString::fromLatin1(QUrl::toPercentEncoding(truncatedForQuote(line.text)));
-    replyIcon = " <a href='" + anchor + "' style='text-decoration:none;'>↩</a>";
-  }
-
-  QString leftCell;
-  QString rightCell;
-
-  switch (line.kind) {
-    case LineKind::System:
-      leftCell = timePrefix;
-      rightCell =
-          "<i style='color:" + theme_.systemMessage.name() + ";'>[" + tr("SISTEMA") + "] " + body + "</i>";
-      break;
-    case LineKind::Own:
-      leftCell = timePrefix + "<b style='color:" + theme_.ownMessage.name() + ";'>" +
-                line.who.toHtmlEscaped() + ":</b>" + replyIcon;
-      rightCell = body;
-      break;
-    case LineKind::Peer:
-      leftCell = timePrefix + "<b style='color:" + theme_.peerMessage.name() + ";'>" +
-                line.who.toHtmlEscaped() + ":</b>" + replyIcon;
-      rightCell = body;
-      break;
-  }
-
-  // Tabla de 2 columnas en vez de una sola linea de texto: si el mensaje
-  // ocupa varias lineas (por ser largo y envolver, o por saltos de linea
-  // reales), el contenido queda alineado bajo si mismo en la columna
-  // derecha en vez de irse al margen izquierdo como si fuera un mensaje
-  // nuevo. La columna izquierda (hora + nombre) no se envuelve nunca.
-  return "<table style='margin:0;' cellspacing='0' cellpadding='0'><tr>"
-        "<td style='white-space:nowrap; vertical-align:top; padding-right:6px;'>" + leftCell +
-        "</td><td style='vertical-align:top;'>" + rightCell + "</td></tr></table>";
-}
 
 bool MainWindow::sameLocalDay(qint64 epochSecsA, qint64 epochSecsB) {
   return QDateTime::fromSecsSinceEpoch(epochSecsA).date() ==
         QDateTime::fromSecsSinceEpoch(epochSecsB).date();
 }
 
-QString MainWindow::dateDividerHtml(qint64 epochSecs) const {
-  QDate date = QDateTime::fromSecsSinceEpoch(epochSecs).date();
-  // El patron de fecha en si tambien depende del idioma (el espanol usa
-  // "d 'de' MMMM 'de' yyyy"; el ingles no tiene ese "de" -- se deja que
-  // QLocale::dateFormat() elija el patron correcto para cada idioma en vez
-  // de fijar uno solo).
-  QLocale locale = languageLocale(currentLanguage());
-  QString text = locale.toString(date, locale.dateFormat(QLocale::LongFormat));
-  // Tabla de una celda en vez de <div style='text-align:center'>: QTextEdit::append()
-  // ignora la alineacion del primer bloque del HTML que se le pasa, asi que un
-  // div/p nunca se centra; la alineacion de una celda de tabla si se respeta.
-  return "<table width='100%' style='margin:6px 0;' cellspacing='0' cellpadding='0'><tr>"
-        "<td align='center' style='color:" + theme_.systemMessage.name() + ";'><i>" +
-        text.toHtmlEscaped() + "</i></td></tr></table>";
+QString MainWindow::dateText(qint64 epochSecs) {
+  // El patron tambien depende del idioma (el espanol usa "d 'de' MMMM 'de'
+  // yyyy"; el ingles no tiene ese "de").
+  const QLocale locale = languageLocale(currentLanguage());
+  return locale.toString(QDateTime::fromSecsSinceEpoch(epochSecs).date(),
+                         locale.dateFormat(QLocale::LongFormat));
 }
 
 void MainWindow::appendLiveLine(const std::string& key, const ChatLine& line) {
@@ -667,22 +673,24 @@ void MainWindow::appendLiveLine(const std::string& key, const ChatLine& line) {
     const ChatLine& prev = history[history.size() - 2];
     if (prev.timestamp > 0 && sameLocalDay(prev.timestamp, line.timestamp)) needDivider = false;
   }
-  if (needDivider) chatView_->append(dateDividerHtml(line.timestamp));
-  chatView_->append(formatLine(line));
+  if (needDivider) chatView_->appendDivider(dateText(line.timestamp));
+  chatView_->appendLine(line, history.size() < 2 || !continuesBlock(history[history.size() - 2], line));
 }
 
 void MainWindow::applyTheme() {
   qApp->setStyleSheet(theme_.toQss());
+  // El color de los enlaces de un QLabel no se puede poner en la hoja de estilo.
+  QPalette palette = qApp->palette();
+  palette.setColor(QPalette::Link, theme_.accent);
+  palette.setColor(QPalette::LinkVisited, theme_.accent);
+  qApp->setPalette(palette);
 
   if (loginBackground_) loginBackground_->setBaseColor(theme_.background);
   if (chatBackground_) chatBackground_->setBaseColor(theme_.background);
 
-  if (chatView_) {
-    // El fondo se mantiene transparente a proposito (para ver el logo
-    // difuminado del contenedor); solo el color de texto sigue al tema.
-    chatView_->setStyleSheet(
-        QString("QTextEdit { background: transparent; color: %1; }").arg(theme_.foreground.name()));
-  }
+  chatView_->setTheme(theme_);
+  conversationDelegate_->setTheme(theme_);
+  conversationList_->doItemsLayout();
 
   equalizeRowHeights();
   renderActiveConversation();
@@ -703,13 +711,12 @@ void MainWindow::equalizeRowHeights() {
     }
     for (QWidget* w : row) w->setFixedHeight(height);
   };
-  equalize({searchToggleButton_, disconnectButton_});
-  equalize({messageEdit_, emojiButton_, attachButton_, sendButton_});
+  equalize({composer_, emojiButton_, attachButton_, sendButton_});
   equalize({searchEdit_, searchPrevButton_, searchNextButton_, searchCloseButton_});
 }
 
 void MainWindow::onSettingsClicked() {
-  SettingsDialog dialog(theme_, updateChecker_, this);
+  SettingsDialog dialog(theme_, updateChecker_, loggedIn_ ? &messenger_ : nullptr, this);
   if (dialog.exec() == QDialog::Accepted) {
     theme_ = dialog.resultTheme();
     theme_.save();
@@ -750,13 +757,21 @@ void MainWindow::ensureConversationListed(const std::string& key, const QString&
   // mismo tampoco toca la red en absoluto).
   bool isPseudo = (key == kSystemKey || key == myUsername_);
 
-  auto* item = new QListWidgetItem(label);
+  auto* item = new ConversationItem(label);
   item->setData(Qt::UserRole, QString::fromStdString(key));
+  if (key == kSystemKey) {
+    item->setData(ConversationItem::GlyphRole, "*");
+  } else if (key == myUsername_) {
+    item->setData(ConversationItem::GlyphRole, "~");
+  } else if (isGroup) {
+    item->setData(ConversationItem::GlyphRole, "#");
+  }
   if (!isPseudo && !isGroup) {
     // Gris por defecto hasta que llegue la respuesta de la suscripcion.
     item->setIcon(presenceIcon(false));
   }
   conversationList_->addItem(item);
+  refreshPreview(key);
 
   if (!isPseudo && !isGroup && loggedIn_) {
     Writer w;
@@ -765,11 +780,33 @@ void MainWindow::ensureConversationListed(const std::string& key, const QString&
   }
 }
 
+void MainWindow::refreshPreview(const std::string& key) {
+  QListWidgetItem* item = findConversationItem(key);
+  if (!item) return;
+  const auto& history = conversations_[key];
+  if (!history.empty()) {
+    const ChatLine& line = history.back();
+    QString text = line.text;
+    if (line.rawHtml) {
+      if (const auto link = AttachmentLink::parse(line.text)) text = link->label;
+    }
+    if (line.kind == LineKind::Own && key != myUsername_) {
+      text = tr("tu: %1").arg(text);
+    } else if (line.kind == LineKind::Peer && groups_.count(key)) {
+      text = line.who + ": " + text;
+    }
+    item->setData(ConversationItem::PreviewRole, text.left(200).simplified());
+    item->setData(ConversationItem::TimeRole, line.timestamp);
+  }
+  conversationList_->sortItems();
+}
+
 void MainWindow::logSystem(const QString& text) {
   ChatLine line{LineKind::System, QString(), text, QDateTime::currentSecsSinceEpoch(), false,
                QString(), QString()};
   conversations_[kSystemKey].push_back(line);
   appendLiveLine(kSystemKey, line);
+  refreshPreview(kSystemKey);
   if (localStore_.isUnlocked()) {
     try {
       localStore_.appendHistoryLine(kSystemKey, static_cast<int>(LineKind::System), "",
@@ -785,18 +822,23 @@ void MainWindow::logSystem(const QString& text) {
 void MainWindow::logChat(const std::string& peerKey, LineKind kind, const QString& who,
                          const QString& text, bool rawHtml, const QString& persistText,
                          qint64 timestamp, const QString& replyToSender,
-                         const QString& replyToText) {
-  ensureConversationListed(peerKey, QString::fromStdString(peerKey));
+                         const QString& replyToText, const std::string& uid) {
+  // Un grupo que ya no (o todavia no) esta en la lista se guarda sin mas: su
+  // clave es un identificador que no significa nada para nadie.
+  if (!knownGroupKeys_.count(peerKey) || groups_.count(peerKey)) {
+    ensureConversationListed(peerKey, QString::fromStdString(peerKey));
+  }
   qint64 effectiveTimestamp = timestamp != 0 ? timestamp : QDateTime::currentSecsSinceEpoch();
   ChatLine line{kind, who, text, effectiveTimestamp, rawHtml, replyToSender, replyToText};
   conversations_[peerKey].push_back(line);
   appendLiveLine(peerKey, line);
+  refreshPreview(peerKey);
   if (localStore_.isUnlocked()) {
     try {
       const QString& toPersist = persistText.isEmpty() ? text : persistText;
       localStore_.appendHistoryLine(peerKey, static_cast<int>(kind), who.toStdString(),
                                     toPersist.toStdString(), rawHtml, effectiveTimestamp,
-                                    replyToSender.toStdString(), replyToText.toStdString());
+                                    replyToSender.toStdString(), replyToText.toStdString(), uid);
     } catch (const std::exception& e) {
       // Un fallo de persistencia local NUNCA debe poder cortar el flujo de
       // mensajeria en vivo (el mensaje ya se mostro arriba, ya se envio o
@@ -831,73 +873,16 @@ Bytes MainWindow::encodeOutgoingText(const std::string& text) const {
   return MessagePayload::encodeText(text);
 }
 
-void MainWindow::trySaveSession(const std::string& peer) {
-  if (!localStore_.isUnlocked()) return;
-  try {
-    localStore_.saveSession(peer, crypto_.exportSession(peer));
-  } catch (const std::exception& e) {
-    qWarning() << "LocalStore: fallo guardando la sesion con" << QString::fromStdString(peer)
-               << ":" << e.what();
+void MainWindow::loadHistoryFromStore(bool includeSystem) {
+  for (const std::string& groupId : localStore_.loadKnownGroupKeys()) {
+    knownGroupKeys_.insert(groupId);
   }
-}
-
-void MainWindow::ensureOneTimePrekeys() {
-  if (!localStore_.isUnlocked()) return;
-  try {
-    if (localStore_.countOneTimePrekeys() < kOneTimePrekeyLowWatermark) {
-      std::vector<std::pair<Bytes, Bytes>> fresh;
-      for (size_t n = localStore_.countOneTimePrekeys(); n < kOneTimePrekeyTarget; ++n) {
-        auto kp = templar::crypto::generateX25519KeyPair();
-        Bytes pub(kp.pk, kp.pk + crypto_box_PUBLICKEYBYTES);
-        Bytes sec(kp.sk, kp.sk + crypto_box_SECRETKEYBYTES);
-        fresh.emplace_back(std::move(pub), std::move(sec));
-      }
-      localStore_.saveOneTimePrekeys(fresh);
-    }
-
-    // Se republica el pool local completo, no solo lo nuevo: el servidor
-    // ignora silenciosamente las que ya tenia (misma clave publica), y asi
-    // no hace falta llevar la cuenta de cuales se subieron ya en una sesion
-    // anterior.
-    std::vector<Bytes> publics = localStore_.listOneTimePrekeyPublics();
-    Writer w;
-    w.u32(static_cast<uint32_t>(publics.size()));
-    for (const Bytes& pub : publics) w.blob(pub);
-    net_.sendFrame(MsgType::PublishOtpk, w.take());
-  } catch (const std::exception& e) {
-    qWarning() << "LocalStore: fallo gestionando el pool de one-time prekeys:" << e.what();
-  }
-}
-
-std::optional<templar::crypto::X25519KeyPair> MainWindow::takeMatchingOneTimePrekey(
-    const Bytes& usedOneTimePrekeyPub) {
-  if (usedOneTimePrekeyPub.empty() || !localStore_.isUnlocked()) return std::nullopt;
-
-  try {
-    auto secret = localStore_.takeOneTimePrekeySecret(usedOneTimePrekeyPub);
-    if (!secret || secret->size() != crypto_box_SECRETKEYBYTES ||
-        usedOneTimePrekeyPub.size() != crypto_box_PUBLICKEYBYTES) {
-      logSystem(
-          tr("Aviso: el remitente dice haber usado una one-time prekey que no tenemos en local "
-             "(almacen desincronizado) -- se cae a modo de 3-DH para este mensaje."));
-      return std::nullopt;
-    }
-    templar::crypto::X25519KeyPair kp{};
-    std::copy(usedOneTimePrekeyPub.begin(), usedOneTimePrekeyPub.end(), kp.pk);
-    std::copy(secret->begin(), secret->end(), kp.sk);
-    return kp;
-  } catch (const std::exception& e) {
-    qWarning() << "LocalStore: fallo consumiendo one-time prekey:" << e.what();
-    return std::nullopt;
-  }
-}
-
-void MainWindow::loadHistoryFromStore() {
   // El log de sistema puede ya tener lineas de ESTA sesion (p.ej. "Conectado
   // a ...", registradas antes del login) -- las cargadas del almacen van
   // primero para no romper el orden cronologico.
   std::vector<ChatLine> priorSystem;
-  for (const auto& hl : localStore_.loadHistory(kSystemKey)) {
+  for (const auto& hl : includeSystem ? localStore_.loadHistory(kSystemKey)
+                                      : std::vector<HistoryLine>{}) {
     priorSystem.push_back(ChatLine{static_cast<LineKind>(hl.kind), QString::fromStdString(hl.who),
                                    QString::fromStdString(hl.text), hl.createdAt, hl.rawHtml,
                                    QString::fromStdString(hl.replyToSender),
@@ -930,7 +915,9 @@ void MainWindow::loadHistoryFromStore() {
                                QString::fromStdString(hl.replyToText)});
     }
     conversations_[key] = std::move(lines);
+    refreshPreview(key);
   }
+  refreshPreview(kSystemKey);
 
   renderActiveConversation();
 }
@@ -943,14 +930,17 @@ void MainWindow::renderActiveConversation() {
   chatView_->clear();
   qint64 lastShownDay = 0;
   bool haveLastShownDay = false;
+  const ChatLine* previous = nullptr;
   for (const ChatLine& line : conversations_[activeConversation_]) {
     if (line.timestamp > 0 && (!haveLastShownDay || !sameLocalDay(lastShownDay, line.timestamp))) {
-      chatView_->append(dateDividerHtml(line.timestamp));
+      chatView_->appendDivider(dateText(line.timestamp));
       lastShownDay = line.timestamp;
       haveLastShownDay = true;
     }
-    chatView_->append(formatLine(line));
+    chatView_->appendLine(line, !previous || !continuesBlock(*previous, line));
+    previous = &line;
   }
+  chatView_->scrollToEnd();
 }
 
 // --- Busqueda dentro de la conversacion abierta ---
@@ -1070,11 +1060,15 @@ void MainWindow::updateSidebarUnreadStyle(const std::string& peerKey) {
 
   QString label = displayLabelFor(peerKey);
   item->setText(count > 0 ? QString("%1 (%2)").arg(label).arg(count) : label);
+  item->setData(ConversationItem::NameRole, label);
+  item->setData(ConversationItem::UnreadRole, count);
 }
 
 QString MainWindow::displayLabelFor(const std::string& key) const {
   auto it = groups_.find(key);
   if (it != groups_.end()) return QString::fromStdString(it->second.name);
+  if (key == kSystemKey) return tr("Sistema");
+  if (key == myUsername_) return tr("Tú");
   return QString::fromStdString(key);
 }
 
@@ -1092,10 +1086,11 @@ void MainWindow::markUnread(const std::string& peerKey) {
   }
 }
 
-void MainWindow::clearUnread(const std::string& peerKey) {
+void MainWindow::clearUnread(const std::string& peerKey, bool tell) {
   auto it = unreadCounts_.find(peerKey);
   if (it == unreadCounts_.end() || it->second == 0) return;  // ya estaba limpio
 
+  if (tell) messenger_.markRead(peerKey);
   unreadCounts_[peerKey] = 0;
   updateSidebarUnreadStyle(peerKey);
 
@@ -1127,85 +1122,62 @@ void MainWindow::onConversationSelected(QListWidgetItem* current, QListWidgetIte
 
   if (activeConversation_ != kSystemKey) clearUnread(activeConversation_);
 
-  bool isRealChat = (activeConversation_ != kSystemKey);
-  messageEdit_->setEnabled(isRealChat && loggedIn_);
-  sendButton_->setEnabled(isRealChat && loggedIn_);
-  emojiButton_->setEnabled(isRealChat && loggedIn_);
-  attachButton_->setEnabled(isRealChat && loggedIn_);
-  updateGroupHeader();
+  setLoggedInUiState(loggedIn_);
+  if (messageEdit_->isEnabled()) messageEdit_->setFocus();
+  updateChatHeader();
 }
 
 void MainWindow::onNewChatClicked() {
   if (!loggedIn_) return;
 
+  // Se queda abierto hasta que el servidor confirma que el usuario existe (ver
+  // el case LookupUserResult de onFrameReceived).
   NewChatDialog dialog(this);
-  if (dialog.exec() != QDialog::Accepted) return;
-
-  std::string peer = dialog.resultUsername().toStdString();
-  if (peer.empty() || peer == kSystemKey) return;
-
-  // Si ya esta en la barra lateral no hay nada que comprobar.
-  if (listedKeys_.count(peer)) {
-    selectConversation(peer);
-    return;
-  }
-
-  // No se lista hasta que el servidor confirme que el usuario existe (ver el
-  // case LookupUserResult de onFrameReceived).
-  pendingChatLookups_.insert(peer);
-  Writer w;
-  w.str(peer);
-  net_.sendFrame(MsgType::LookupUser, w.take());
+  newChatDialog_ = &dialog;
+  connect(&dialog, &NewChatDialog::submitted, this, [this, &dialog](const QString& name) {
+    const std::string peer = name.toStdString();
+    // Si ya esta en la barra lateral no hay nada que comprobar.
+    if (listedKeys_.count(peer)) {
+      selectConversation(peer);
+      dialog.accept();
+      return;
+    }
+    pendingChatLookups_.insert(peer);
+    Writer w;
+    w.str(peer);
+    net_.sendFrame(MsgType::LookupUser, w.take());
+  });
+  dialog.exec();
+  pendingChatLookups_.clear();  // cancelado: lo que conteste ya no abre nada
 }
 
 // --- Grupos ---
 
-void MainWindow::fanOutToGroup(const std::string& groupId, const Bytes& payload) {
-  auto it = groups_.find(groupId);
-  if (it == groups_.end()) return;
-  // Copia: outbox_ puede llamar de vuelta a este objeto mientras se recorre.
-  const std::vector<std::string> members = it->second.members;
-  for (const std::string& member : members) {
-    if (member == myUsername_) continue;
-    outbox_.enqueue(OutboundMessage{member, groupId, payload, {}, {}, {}});
+void MainWindow::updateChatHeader() {
+  const auto it = groups_.find(activeConversation_);
+  const bool isGroup = it != groups_.end();
+  chatTitleLabel_->setText(displayLabelFor(activeConversation_));
+
+  QString detail;
+  if (activeConversation_ == kSystemKey) {
+    detail = tr("registro local");
+  } else if (activeConversation_ == myUsername_) {
+    detail = tr("notas para ti");
+  } else if (isGroup) {
+    detail = tr("CANAL CIFRADO · %1 miembros · admin: %2")
+                 .arg(it->second.members.size())
+                 .arg(QString::fromStdString(it->second.adminUsername));
+  } else {
+    detail = tr("CANAL CIFRADO · %1")
+                 .arg(onlinePeers_.count(activeConversation_) ? tr("en linea") : tr("ausente"));
   }
-}
+  groupInfoLabel_->setText(detail);
 
-void MainWindow::sendGroupMessage(const std::string& groupId, const std::string& text) {
-  auto it = groups_.find(groupId);
-  if (it == groups_.end()) return;
-
-  // Se registra la linea propia una sola vez, ya (optimista): igual que al
-  // mandar a un peer con sesion ya establecida, no se espera a que cada
-  // reparto individual confirme para mostrarla.
-  logChat(groupId, LineKind::Own, QString::fromStdString(myUsername_), QString::fromStdString(text),
-         /*rawHtml=*/false, /*persistText=*/QString(), /*timestamp=*/0, pendingReplyToSender_,
-         pendingReplyToText_);
-
-  fanOutToGroup(groupId, encodeOutgoingText(text));
-}
-
-void MainWindow::updateGroupHeader() {
-  auto it = groups_.find(activeConversation_);
-  if (it == groups_.end()) {
-    groupInfoLabel_->setVisible(false);
-    addMemberButton_->setVisible(false);
-    kickButton_->setVisible(false);
-    leaveGroupButton_->setVisible(false);
-    return;
-  }
-
-  const GroupInfo& info = it->second;
-  groupInfoLabel_->setText(tr("Grupo: %1 miembro(s) -- admin: %2")
-                               .arg(info.members.size())
-                               .arg(QString::fromStdString(info.adminUsername)));
-  groupInfoLabel_->setVisible(true);
-
-  bool isAdmin = (info.adminUsername == myUsername_);
+  const bool isAdmin = isGroup && it->second.adminUsername == myUsername_;
   addMemberButton_->setVisible(isAdmin);
   kickButton_->setVisible(isAdmin);
-  kickButton_->setEnabled(isAdmin && info.members.size() > 1);
-  leaveGroupButton_->setVisible(true);  // cualquier miembro puede salir, no solo el admin
+  kickButton_->setEnabled(isAdmin && it->second.members.size() > 1);
+  leaveGroupButton_->setVisible(isGroup);  // cualquier miembro puede salir, no solo el admin
 }
 
 void MainWindow::removeGroupFromSidebar(const std::string& groupId) {
@@ -1268,6 +1240,13 @@ void MainWindow::onLeaveGroupClicked() {
   if (it == groups_.end()) return;
   std::string groupId = activeConversation_;
   QString name = displayLabelFor(groupId);
+  if (QMessageBox::question(
+          this, tr("Salir del grupo"),
+          tr("¿Salir de '%1'? Para volver a entrar te tendran que invitar otra vez.").arg(name)) !=
+      QMessageBox::Yes) {
+    return;
+  }
+  if (!groups_.count(groupId)) return;  // expulsado mientras se decidia
 
   Writer w;
   w.str(groupId);
@@ -1333,6 +1312,15 @@ void MainWindow::respondToSelectedInvite(bool accept) {
   updateInvitePanelVisibility();
 }
 
+void MainWindow::removeInvite(uint32_t inviteId) {
+  for (int row = 0; row < inviteList_->count(); ++row) {
+    if (inviteList_->item(row)->data(Qt::UserRole).toULongLong() != inviteId) continue;
+    delete inviteList_->takeItem(row);
+    break;
+  }
+  updateInvitePanelVisibility();
+}
+
 void MainWindow::updateInvitePanelVisibility() {
   bool hasInvites = inviteList_->count() > 0;
   inviteLabel_->setVisible(hasInvites);
@@ -1393,43 +1381,42 @@ void MainWindow::startOutgoingFileTransfer(const QString& path) {
     startSelfFileAttach(path);
     return;
   }
-  bool isGroup = groups_.count(peer) != 0;
-  if (!isGroup && !crypto_.hasSession(peer)) {
-    logSystem(tr("Manda primero un mensaje de texto a %1 para establecer la conversacion antes "
-                 "de enviar archivos.")
-                  .arg(QString::fromStdString(peer)));
-    return;
-  }
+  beginUpload(path, peer, groups_.count(peer) != 0, /*ownAttachment=*/0);
+}
+
+bool MainWindow::beginUpload(const QString& path, const std::string& peer, bool isGroup,
+                             int64_t ownAttachment) {
   // Ya no hace falta que el destinatario este en linea: el archivo se sube
   // al servidor de una vez, y solo un puntero pequeno (FileBlobPointer) va
   // por su canal cifrado -- ese si se pone en cola normal si esta
   // desconectado, igual que un mensaje de texto.
   if (outgoingTransfer_ || activeDownload_) {
     logSystem(tr("Ya hay una transferencia de archivo en curso, espera a que termine."));
-    return;
+    return false;
   }
 
   QFileInfo info(path);
   qint64 size = info.size();
   if (size <= 0) {
     logSystem(tr("No se pudo leer el archivo seleccionado."));
-    return;
+    return false;
   }
   if (static_cast<uint64_t>(size) > kMaxFileSize) {
     logSystem(tr("El archivo supera el limite de %1 MB de esta version.")
                  .arg(kMaxFileSize / (1024 * 1024)));
-    return;
+    return false;
   }
 
   auto file = std::make_unique<QFile>(path);
   if (!file->open(QIODevice::ReadOnly)) {
     logSystem(tr("No se pudo abrir el archivo seleccionado para leerlo."));
-    return;
+    return false;
   }
 
   OutgoingTransfer transfer;
   transfer.peer = peer;
   transfer.isGroup = isGroup;
+  transfer.ownAttachment = ownAttachment;
   transfer.filename = info.fileName();
   transfer.totalSize = static_cast<uint64_t>(size);
   transfer.file = std::move(file);
@@ -1448,6 +1435,7 @@ void MainWindow::startOutgoingFileTransfer(const QString& path) {
   transferProgress_->setVisible(true);
   // fileSendTimer_ arranca al llegar UploadBlobBeginOk con el blobId (ver
   // onFrameReceived) -- todavia no hay nada que mandar sin el.
+  return true;
 }
 
 void MainWindow::startSelfFileAttach(const QString& path) {
@@ -1480,6 +1468,20 @@ void MainWindow::startSelfFileAttach(const QString& path) {
                 QString::fromLatin1(QUrl::toPercentEncoding(destPath)) + "'>📄 " +
                 info.fileName().toHtmlEscaped() + " (" + sizeText + ")</a>";
   logChat(myUsername_, LineKind::Own, QString::fromStdString(myUsername_), link, /*rawHtml=*/true);
+
+  AttachmentRecord rec;
+  rec.conversationKey = myUsername_;
+  rec.own = true;
+  rec.who = myUsername_;
+  rec.filename = info.fileName().toStdString();
+  rec.fileSize = static_cast<uint64_t>(destInfo.size());
+  rec.localRef = destPath.toStdString();
+  try {
+    const int64_t id = localStore_.addAttachment(rec);
+    if (messenger_.hasOtherDevices()) beginUpload(destPath, myUsername_, false, id);
+  } catch (const std::exception& e) {
+    qWarning() << "LocalStore: fallo guardando un adjunto:" << e.what();
+  }
 }
 
 void MainWindow::sendNextFileChunk() {
@@ -1530,77 +1532,120 @@ void MainWindow::sendBlobPointerAndFinish() {
   transferProgress_->setVisible(false);
   transferLabel_->setVisible(false);
 
-  if (t.isGroup) {
-    // Mismo mecanismo de fan-out que un mensaje de texto de grupo -- la
-    // subida ya se hizo UNA vez, esto solo manda un puntero pequeno por
-    // miembro.
-    logChat(t.peer, LineKind::Own, QString::fromStdString(myUsername_),
-           tr("Archivo enviado: %1").arg(t.filename));
+  if (t.ownAttachment != 0) {
+    try {
+      localStore_.setAttachmentBlob(t.ownAttachment, t.blobId, keyBytes, headerBytes);
+    } catch (const std::exception& e) {
+      qWarning() << "LocalStore: fallo guardando un adjunto:" << e.what();
+    }
+    messenger_.shareOwn(t.peer, pointerPayload);
+    return;
+  }
+  auto group = groups_.find(t.peer);
+  if (t.isGroup && group == groups_.end()) return;  // ya no estamos en el
+  messenger_.send(t.peer, t.isGroup ? &group->second.members : nullptr, pointerPayload);
+}
 
-    fanOutToGroup(t.peer, pointerPayload);
+QString MainWindow::rememberFile(const Messenger::Message& m) {
+  const DecodedPayload& f = m.content;
+  if (!isValidBlobId(f.blobId) || f.fileSize > kMaxFileSize ||
+      f.fileKey.size() != templar::crypto::kFileKeyBytes ||
+      f.fileHeader.size() != templar::crypto::kFileHeaderBytes) {
+    logSystem(tr("Se rechaza un puntero de archivo invalido de %1.")
+                  .arg(QString::fromStdString(m.sender)));
+    return {};
+  }
+
+  AttachmentRecord rec;
+  rec.conversationKey = m.conversation;
+  rec.own = m.own;
+  rec.who = m.sender;
+  rec.filename = f.filename;
+  rec.fileSize = f.fileSize;
+  rec.createdAt = m.sentAt;
+  rec.blobId = f.blobId;
+  rec.fileKey = f.fileKey;
+  rec.fileHeader = f.fileHeader;
+  try {
+    localStore_.addAttachment(rec);
+  } catch (const std::exception& e) {
+    qWarning() << "LocalStore: fallo guardando un adjunto:" << e.what();
+  }
+
+  const QString filename = QString::fromStdString(f.filename);
+  if (m.own && !m.fromOtherDevice) return tr("Archivo enviado: %1").arg(filename);
+
+  double mb = static_cast<double>(f.fileSize) / (1024.0 * 1024.0);
+  QString sizeText = QString::number(mb, 'f', mb < 0.1 ? 3 : 1) + " MB";
+  // La unica linea con HTML que generamos nosotros (ver ChatLine::rawHtml): el
+  // nombre del archivo SI se escapa, porque viene de otra persona. El enlace
+  // funciona hasta que el blob caduque en el servidor (30 dias).
+  return "<a href='templar-download:" + QString::fromStdString(f.blobId) + "'>⬇ " +
+         tr("Descargar") + " " + filename.toHtmlEscaped() + " (" + sizeText + ")</a>";
+}
+
+void MainWindow::onMessage(const Messenger::Message& m) {
+  const bool isFile = m.content.kind == PayloadKind::FileBlobPointer;
+  if (m.isGroup) knownGroupKeys_.insert(m.conversation);
+
+  const QString text = isFile ? rememberFile(m) : QString::fromStdString(m.content.text);
+  if (text.isEmpty()) return;
+  const QString sender = QString::fromStdString(m.sender);
+  logChat(m.conversation, m.own ? LineKind::Own : LineKind::Peer, sender, text,
+          /*rawHtml=*/isFile && (!m.own || m.fromOtherDevice), /*persistText=*/QString(), m.sentAt,
+          QString::fromStdString(m.content.replyToSender),
+          QString::fromStdString(m.content.replyToText), m.uid);
+
+  if (m.own) {
+    // Si se ha contestado desde otro dispositivo, alli ya se habia leido.
+    if (m.fromOtherDevice) clearUnread(m.conversation, /*tell=*/false);
+    return;
+  }
+  if (m.conversation != activeConversation_) {
+    markUnread(m.conversation);
   } else {
-    outbox_.enqueue(OutboundMessage{t.peer, "", pointerPayload,
-                                    tr("Archivo enviado: %1").arg(t.filename), {}, {}});
+    messenger_.markRead(m.conversation);
+  }
+  if (trayIcon_ && shouldNotify()) {
+    // Contenido generico a proposito: el texto real no aparece en la
+    // notificacion del sistema (puede verse en la pantalla de bloqueo o quedar
+    // en el historial).
+    const QString body = m.isGroup ? (isFile ? tr("Nuevo archivo de %1") : tr("Nuevo mensaje de %1")).arg(sender)
+                                   : (isFile ? tr("Nuevo archivo") : tr("Nuevo mensaje"));
+    trayIcon_->showMessage(displayLabelFor(m.conversation), body, QSystemTrayIcon::Information, 4000);
   }
 }
 
-void MainWindow::onFileBlobPointerReceived(const std::string& originKey, const std::string& sender,
-                                           const std::string& blobId, const QString& filename,
-                                           uint64_t fileSize, const Bytes& fileKey,
-                                           const Bytes& fileHeader, qint64 sentAt) {
-  if (!isValidBlobId(blobId) || fileSize > kMaxFileSize ||
-      fileKey.size() != templar::crypto::kFileKeyBytes ||
-      fileHeader.size() != templar::crypto::kFileHeaderBytes) {
-    logSystem(tr("Se rechaza un puntero de archivo invalido de %1.")
-                  .arg(QString::fromStdString(sender)));
-    return;
+void MainWindow::onSendFailed(const std::string& to, OutboundQueue::Failure failure,
+                              const QString& detail) {
+  const QString peer = QString::fromStdString(to);
+  switch (failure) {
+    case OutboundQueue::Failure::BadSignature:
+      logSystem(tr("Las claves de '%1' no estan bien firmadas -- posible intermediario. "
+                   "Mensaje NO enviado.")
+                    .arg(peer));
+      break;
+    case OutboundQueue::Failure::BadBundle:
+      logSystem(tr("El servidor ha enviado claves ilegibles de '%1'. Mensaje NO enviado.").arg(peer));
+      break;
+    case OutboundQueue::Failure::ServerError:
+      logSystem(tr("Mensaje NO enviado a '%1': %2").arg(peer, detail));
+      break;
+    case OutboundQueue::Failure::TooLong:
+      logSystem(tr("Mensaje NO enviado: es demasiado largo."));
+      break;
+    case OutboundQueue::Failure::CryptoError:
+      logSystem(tr("No se pudo cifrar un mensaje para '%1': %2").arg(peer, detail));
+      break;
   }
-
-  PendingBlobDownload pending;
-  pending.originKey = originKey;
-  pending.sender = sender;
-  pending.filename = filename;
-  pending.fileSize = fileSize;
-  std::copy(fileKey.begin(), fileKey.end(), pending.key.begin());
-  std::copy(fileHeader.begin(), fileHeader.end(), pending.header.begin());
-  pendingBlobDownloads_[blobId] = std::move(pending);
-
-  if (localStore_.isUnlocked()) {
-    try {
-      templar::client::PendingBlobDownloadRecord rec;
-      rec.blobId = blobId;
-      rec.originKey = originKey;
-      rec.sender = sender;
-      rec.filename = filename.toStdString();
-      rec.fileSize = fileSize;
-      rec.fileKey = fileKey;
-      rec.fileHeader = fileHeader;
-      localStore_.savePendingBlobDownload(rec);
-    } catch (const std::exception& e) {
-      qWarning() << "LocalStore: fallo guardando un puntero de archivo pendiente:" << e.what();
-    }
-  }
-
-  double mb = static_cast<double>(fileSize) / (1024.0 * 1024.0);
-  QString sizeText = QString::number(mb, 'f', mb < 0.1 ? 3 : 1) + " MB";
-  // rawHtml=true: la unica linea que nosotros mismos generamos con HTML de
-  // proposito (ver el comentario de ChatLine::rawHtml) -- el nombre del
-  // archivo SI se escapa a mano porque ese si viene de otra persona. Se
-  // persiste este mismo enlace (no un texto de repuesto): como la clave
-  // ahora tambien se guarda (ver savePendingBlobDownload arriba), el
-  // enlace SIGUE funcionando tras reiniciar la app, hasta que se descargue
-  // o el blob caduque en el servidor (30 dias).
-  QString link = "<a href='templar-download:" + QString::fromStdString(blobId) + "'>⬇ " +
-                tr("Descargar") + " " + filename.toHtmlEscaped() + " (" + sizeText + ")</a>";
-  logChat(originKey, LineKind::Peer, QString::fromStdString(sender), link, /*rawHtml=*/true,
-         /*persistText=*/QString(), sentAt);
-  if (originKey != activeConversation_) markUnread(originKey);
 }
 
 void MainWindow::startBlobDownload(const std::string& blobId) {
-  auto it = pendingBlobDownloads_.find(blobId);
-  if (it == pendingBlobDownloads_.end()) {
-    logSystem(tr("Ese enlace de descarga ya no esta disponible en esta sesion."));
+  const auto pending =
+      localStore_.isUnlocked() ? localStore_.attachmentByBlob(blobId) : std::nullopt;
+  if (!pending || pending->fileKey.size() != templar::crypto::kFileKeyBytes ||
+      pending->fileHeader.size() != templar::crypto::kFileHeaderBytes) {
+    logSystem(tr("Ese archivo ya no esta disponible."));
     return;
   }
   if (activeDownload_) {
@@ -1608,17 +1653,17 @@ void MainWindow::startBlobDownload(const std::string& blobId) {
     return;
   }
 
-  // El puntero (con la clave) se conserva hasta que la descarga termine bien:
-  // borrarlo al empezar dejaba el archivo irrecuperable si se cortaba la
-  // conexion a medias. Ver onBlobEndReceived.
-  const PendingBlobDownload pending = it->second;
+  templar::crypto::FileKey key{};
+  templar::crypto::FileHeader header{};
+  std::copy(pending->fileKey.begin(), pending->fileKey.end(), key.begin());
+  std::copy(pending->fileHeader.begin(), pending->fileHeader.end(), header.begin());
 
   QString downloadsDir = QStandardPaths::writableLocation(QStandardPaths::DownloadLocation);
   QDir().mkpath(downloadsDir);
   // .fileName() descarta cualquier componente de ruta (p.ej.
   // "../../etc/passwd") -- nunca hay que confiar en el nombre que manda el
   // otro lado como una ruta real.
-  QString safeName = QFileInfo(pending.filename).fileName();
+  QString safeName = QFileInfo(QString::fromStdString(pending->filename)).fileName();
   if (safeName.isEmpty()) safeName = tr("archivo_recibido");
   QString destPath = uniqueDownloadPath(downloadsDir, safeName);
 
@@ -1630,12 +1675,13 @@ void MainWindow::startBlobDownload(const std::string& blobId) {
 
   ActiveBlobDownload active;
   active.blobId = blobId;
-  active.originKey = pending.originKey;
-  active.sender = pending.sender;
+  active.attachmentId = pending->id;
+  active.originKey = pending->conversationKey;
+  active.sender = pending->who;
   active.filename = QFileInfo(destPath).fileName();
-  active.totalSize = pending.fileSize;
+  active.totalSize = pending->fileSize;
   active.file = std::move(file);
-  active.decryptor = std::make_unique<templar::crypto::FileDecryptor>(pending.key, pending.header);
+  active.decryptor = std::make_unique<templar::crypto::FileDecryptor>(key, header);
   activeDownload_ = std::move(active);
 
   transferLabel_->setText(tr("Descargando: %1").arg(activeDownload_->filename));
@@ -1683,12 +1729,11 @@ void MainWindow::onBlobEndReceived(const std::string& blobId) {
   transferLabel_->setVisible(false);
 
   if (d.finalTagSeen) {
-    pendingBlobDownloads_.erase(blobId);
     if (localStore_.isUnlocked()) {
       try {
-        localStore_.deletePendingBlobDownload(blobId);
+        localStore_.setAttachmentLocalRef(d.attachmentId, savedPath.toStdString());
       } catch (const std::exception& e) {
-        qWarning() << "LocalStore: fallo borrando un puntero de archivo pendiente:" << e.what();
+        qWarning() << "LocalStore: fallo guardando donde esta un archivo:" << e.what();
       }
     }
     logChat(d.originKey, LineKind::Peer, QString::fromStdString(d.sender),
@@ -1726,17 +1771,6 @@ void MainWindow::cancelActiveTransfers() {
 
 // --- UI state ---
 
-void MainWindow::setConnectedUiState(bool connected) {
-  connectButton_->setEnabled(!connected);
-  hostEdit_->setEnabled(!connected);
-  portEdit_->setEnabled(!connected);
-  usernameEdit_->setEnabled(connected);
-  passwordEdit_->setEnabled(connected);
-  registerButton_->setEnabled(connected);
-  loginButton_->setEnabled(connected);
-  if (!connected) setLoggedInUiState(false);
-}
-
 void MainWindow::setLoginError(const QString& message) {
   loginErrorLabel_->setText(message);
   loginErrorLabel_->setVisible(!message.isEmpty());
@@ -1750,77 +1784,137 @@ void MainWindow::setLoggedInUiState(bool loggedIn) {
   sendButton_->setEnabled(loggedIn && isRealChat);
   emojiButton_->setEnabled(loggedIn && isRealChat);
   attachButton_->setEnabled(loggedIn && isRealChat);
+  composer_->setProperty("inactive", !(loggedIn && isRealChat));
+  composer_->style()->unpolish(composer_);
+  composer_->style()->polish(composer_);
 }
 
 // --- Slots de conexion/autenticacion ---
 
-void MainWindow::onConnectClicked() {
-  setLoginError("");
-  statusLabel_->setText(tr("Conectando..."));
-  net_.connectToServer(hostEdit_->text(), static_cast<quint16>(portEdit_->text().toUInt()));
-  QSettings().setValue("lastServerAddress", hostEdit_->text() + ":" + portEdit_->text());
-}
-
 void MainWindow::onDisconnectClicked() { net_.disconnectFromServer(); }
 
-Bytes MainWindow::buildRegisterPayload(const std::string& username,
-                                       const std::string& password) const {
-  const auto& ex = crypto_.identity().exchangeKeys();
-  const auto& ed = crypto_.identity().signingKeys();
-  const auto& spk = crypto_.signedPrekey();
-
-  Writer w;
-  w.str(username);
-  w.str(password);
-  w.blob(ex.pk, crypto_box_PUBLICKEYBYTES);
-  w.blob(ed.pk, crypto_sign_PUBLICKEYBYTES);
-  w.blob(spk.pk, crypto_box_PUBLICKEYBYTES);
-  w.blob(crypto_.signedPrekeySignature());
-  return w.take();
-}
-
 void MainWindow::setAuthInFlight(bool inFlight) {
-  // Con una peticion en vuelo, una segunda pulsacion mandaba otro login y su
-  // LoginOk intentaba abrir el almacen local con la contrasena ya borrada.
-  registerButton_->setEnabled(!inFlight && usernameEdit_->isEnabled());
-  loginButton_->setEnabled(!inFlight && usernameEdit_->isEnabled());
+  authInFlight_ = inFlight;
+  if (!inFlight) pendingAuth_ = AuthAction::None;
+  // Los campos tambien: la contrasena se vuelve a leer al conectar.
+  for (QWidget* w : std::initializer_list<QWidget*>{hostEdit_, portEdit_, usernameEdit_,
+                                                    passwordEdit_, registerButton_, loginButton_}) {
+    w->setEnabled(!inFlight);
+  }
 }
 
-void MainWindow::onRegisterClicked() {
+void MainWindow::startAuth(AuthAction action) {
+  if (authInFlight_ || loggedIn_) return;
   setLoginError("");
-  std::string username = usernameEdit_->text().toStdString();
-  std::string password = passwordEdit_->text().toStdString();
-  if (username.empty() || password.size() < 8) {
+  usernameEdit_->setText(usernameEdit_->text().trimmed());
+  const QString host = hostEdit_->text().trimmed();
+  const uint port = portEdit_->text().toUInt();
+  if (host.isEmpty() || port == 0 || port > 65535) {
+    setLoginError(tr("Escribe la direccion y el puerto del servidor."));
+    return;
+  }
+  if (usernameEdit_->text().isEmpty() || passwordEdit_->text().toStdString().size() < 8) {
     setLoginError(
         tr("El usuario no puede estar vacio y la contrasena necesita al menos 8 caracteres."));
     return;
   }
-  // Identidad nueva para cada cuenta: la que hubiera en memoria puede ser de
-  // otra con la que se entro antes sin cerrar la app.
-  crypto_ = CryptoEngine();
-  cryptoOwner_ = username;
   setAuthInFlight(true);
-  net_.sendFrame(MsgType::Register, buildRegisterPayload(username, password));
+  pendingAuth_ = action;
+  statusLabel_->setText(tr("Conectando..."));
+  QSettings().setValue("lastServerAddress", host + ":" + portEdit_->text());
+  // Siempre una conexion nueva: el servidor corta a los 20 s a quien se queda
+  // sin iniciar sesion.
+  net_.connectToServer(host, static_cast<quint16>(port));
 }
 
-void MainWindow::onLoginClicked() {
+void MainWindow::sendPendingAuth() {
+  const std::string username = usernameEdit_->text().toStdString();
+  const std::string password = passwordEdit_->text().toStdString();
+  if (pendingAuth_ == AuthAction::Register) {
+    messenger_.registerAccount(username, password);
+  } else if (pendingAuth_ == AuthAction::Login) {
+    myUsername_ = username;
+    QSettings().setValue("lastUsername", usernameEdit_->text());
+    messenger_.login(username, password);
+  }
+}
+
+void MainWindow::onRegisterClicked() { startAuth(AuthAction::Register); }
+
+void MainWindow::onLoginClicked() { startAuth(AuthAction::Login); }
+
+void MainWindow::onRegistered() {
+  logSystem(tr("Registro exitoso. Iniciando sesion..."));
+  pendingAuth_ = AuthAction::Login;
+  sendPendingAuth();
+}
+
+void MainWindow::onAuthFailed(const QString& reason) {
+  closeLinkDialogs();
+  setAuthInFlight(false);
+  setLoginError(reason);
+  logSystem(tr("Error de inicio de sesion: %1").arg(reason));
+}
+
+void MainWindow::onLinkRequired(const QString& code, int devicesOnline) {
+  closeLinkDialogs();
+  auto* dialog = new LinkCodeDialog(code, devicesOnline, this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  linkCodeDialog_ = dialog;
+  connect(dialog, &LinkCodeDialog::resetRequested, &messenger_, &Messenger::resetAccount);
+  connect(dialog, &QDialog::rejected, this, [this] {
+    setAuthInFlight(false);
+    net_.disconnectFromServer();
+  });
+  dialog->open();
+}
+
+void MainWindow::onLinkPending(quint32 requestId, const QString& deviceName) {
+  auto* dialog = new LinkApproveDialog(
+      deviceName, [this, requestId](const QString& code) { return messenger_.approveLink(requestId, code); },
+      this);
+  dialog->setAttribute(Qt::WA_DeleteOnClose);
+  approveDialogs_[requestId] = dialog;
+  connect(dialog, &QDialog::rejected, &messenger_,
+          [this, requestId] { messenger_.rejectLink(requestId); });
+  if (trayIcon_ && shouldNotify()) {
+    trayIcon_->showMessage(tr("Dispositivo nuevo"), tr("Alguien quiere entrar en tu cuenta."),
+                           QSystemTrayIcon::Warning, 8000);
+  }
+  dialog->open();
+}
+
+void MainWindow::closeLinkDialogs() {
+  // Sin pasar por reject(), que significa que lo ha decidido la persona.
+  if (linkCodeDialog_) linkCodeDialog_->deleteLater();
+  linkCodeDialog_.clear();
+  for (auto& [_, dialog] : approveDialogs_) {
+    if (dialog) dialog->deleteLater();
+  }
+  approveDialogs_.clear();
+}
+
+void MainWindow::onLoggedIn() {
+  closeLinkDialogs();
   setLoginError("");
-  std::string username = usernameEdit_->text().toStdString();
-  std::string password = passwordEdit_->text().toStdString();
+  loggedIn_ = true;
+  setAuthInFlight(false);
+  passwordEdit_->clear();
+  setLoggedInUiState(true);
+  connectedAsLabel_->setText("TEMPLAR // " + QString::fromStdString(myUsername_));
+  logSystem(tr("Sesion iniciada como %1.").arg(QString::fromStdString(myUsername_)));
+  stack_->setCurrentWidget(chatPage_);
 
-  // La necesitaremos en el handler de LoginOk para desbloquear el almacen
-  // local (que reusa esta misma contrasena) -- capturada aqui en vez de
-  // releer passwordEdit_ mas tarde, por si el usuario edita el campo
-  // mientras el login esta en vuelo.
-  pendingLoginPassword_ = password;
-  pendingLoginUsername_ = username;
-  setAuthInFlight(true);
-  QSettings().setValue("lastUsername", usernameEdit_->text());
-
-  Writer w;
-  w.str(username);
-  w.str(password);
-  net_.sendFrame(MsgType::Login, w.take());
+  // Antes de cargar el historial, para que quede siempre la segunda, justo
+  // despues de "Sistema".
+  ensureConversationListed(myUsername_, tr("Tú"));
+  try {
+    loadHistoryFromStore();
+    loadUnreadCountsFromStore();
+  } catch (const std::exception& e) {
+    logSystem(tr("No se pudo restaurar el almacen local por completo: %1")
+                  .arg(QString::fromUtf8(e.what())));
+  }
 }
 
 // --- Slots de chat ---
@@ -1832,38 +1926,18 @@ void MainWindow::onSendClicked() {
   std::string text = messageEdit_->text().toStdString();
   if (peer.empty() || peer == kSystemKey || text.empty()) return;
 
-  // Se capturan ANTES de mandar nada: cancelReply() (al final de esta
-  // funcion) los borra, y el bootstrap X3DH (rama de abajo) los necesita
-  // mas tarde, cuando ya se habran limpiado.
-  QString replySender = pendingReplyToSender_;
-  QString replyText = pendingReplyToText_;
-
-  if (peer == myUsername_) {
-    // Chat contigo mismo: una nota local, no un mensaje de verdad -- no
-    // hay a quien mas llegarle, asi que no tiene sentido cifrar/mandar
-    // nada por la red (ver el comentario de startSelfFileAttach).
-    logChat(peer, LineKind::Own, QString::fromStdString(myUsername_), QString::fromStdString(text),
-           /*rawHtml=*/false, /*persistText=*/QString(), /*timestamp=*/0, replySender, replyText);
-    messageEdit_->clear();
-    cancelReply();
-    return;
-  }
-
-  if (groups_.count(peer)) {
-    sendGroupMessage(peer, text);
-  } else {
-    outbox_.enqueue(OutboundMessage{peer, "", encodeOutgoingText(text),
-                                    QString::fromStdString(text), replySender, replyText});
-  }
+  auto group = groups_.find(peer);
+  messenger_.send(peer, group != groups_.end() ? &group->second.members : nullptr,
+                  encodeOutgoingText(text));
   messageEdit_->clear();
   cancelReply();
 }
 
 void MainWindow::onNetConnected() {
-  setConnectedUiState(true);
   QString endpoint = hostEdit_->text() + ":" + portEdit_->text();
   statusLabel_->setText(tr("Conectado a %1").arg(endpoint));
   logSystem(tr("Conectado a %1").arg(endpoint));
+  sendPendingAuth();
 }
 
 void MainWindow::clearAccountState() {
@@ -1874,6 +1948,7 @@ void MainWindow::clearAccountState() {
   groups_.clear();
   knownGroupKeys_.clear();
   unreadCounts_.clear();
+  onlinePeers_.clear();
   pendingGroupInvitees_.clear();
   inviteList_->clear();
   updateInvitePanelVisibility();
@@ -1884,21 +1959,31 @@ void MainWindow::clearAccountState() {
   activeConversation_ = kSystemKey;
   ensureConversationListed(kSystemKey, tr("Sistema"));
   conversationList_->setCurrentRow(0);
-  updateGroupHeader();
+  updateChatHeader();
   renderActiveConversation();
 }
 
 void MainWindow::onNetDisconnected() {
-  loggedIn_ = false;
-  setConnectedUiState(false);
-  passwordEdit_->clear();
+  const int unsent = messenger_.logout();
+  closeLinkDialogs();
   statusLabel_->setText(tr("Desconectado."));
+  if (!loggedIn_) {
+    // Sin nada en marcha es el corte normal por no iniciar sesion: no debe
+    // borrar lo escrito ni tapar el error que se este leyendo.
+    if (authInFlight_) setLoginError(tr("El servidor cerro la conexion."));
+    setAuthInFlight(false);
+    return;
+  }
+  loggedIn_ = false;
+  if (newChatDialog_) newChatDialog_->reject();
+  setLoggedInUiState(false);
   clearAccountState();
   logSystem(tr("Conexion cerrada."));
   cancelActiveTransfers();
-  pendingBlobDownloads_.clear();
   pendingChatLookups_.clear();
-  outbox_.clear();
+  if (unsent > 0) {
+    setLoginError(tr("Se corto la conexion y %n mensaje(s) no llegaron a salir.", nullptr, unsent));
+  }
   stack_->setCurrentWidget(loginPage_);
 }
 
@@ -1928,7 +2013,11 @@ void MainWindow::onCertificateNeedsTrust(const QString& host, quint16 port,
   box->setDefaultButton(cancel);
   box->setEscapeButton(cancel);
   connect(box, &QMessageBox::buttonClicked, this, [=, this](QAbstractButton* clicked) {
-    if (clicked != trust) return;
+    if (clicked != trust) {
+      setAuthInFlight(false);
+      statusLabel_->setText(tr("Desconectado."));
+      return;
+    }
     statusLabel_->setText(tr("Conectando..."));
     net_.trustCertificateAndReconnect(host, port, fingerprint);
   });
@@ -1938,147 +2027,18 @@ void MainWindow::onCertificateNeedsTrust(const QString& host, quint16 port,
 void MainWindow::onNetError(QString message) {
   statusLabel_->setText(tr("Error: %1").arg(message));
   logSystem(tr("Error de red: %1").arg(message));
+  if (authInFlight_) {
+    messenger_.logout();
+    closeLinkDialogs();
+    setAuthInFlight(false);
+    setLoginError(message);
+  }
 }
 
 void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
   try {
+    if (messenger_.handleFrame(type, payload)) return;
     switch (type) {
-      case MsgType::RegisterOk: {
-        setAuthInFlight(false);
-        setLoginError("");
-        logSystem(tr("Registro exitoso. Ahora puedes iniciar sesion."));
-
-        // Una cuenta recien registrada NUNCA debe heredar el almacen local
-        // de una cuenta anterior con el mismo nombre de usuario (p.ej. de
-        // pruebas contra otro servidor) -- eso dejaba la identidad del
-        // cliente sin coincidir con la que el servidor acaba de guardar, y
-        // nadie podia completar el intercambio de claves. Se limpia y se
-        // guarda ya la identidad recien registrada.
-        try {
-          std::string username = usernameEdit_->text().toStdString();
-          std::string password = passwordEdit_->text().toStdString();
-          localStore_.resetAndUnlock(username, password);
-
-          PersistedIdentity toSave;
-          toSave.ed = crypto_.identity().signingKeys();
-          toSave.x = crypto_.identity().exchangeKeys();
-          toSave.signedPrekey = crypto_.signedPrekey();
-          toSave.signedPrekeySig = crypto_.signedPrekeySignature();
-          localStore_.saveIdentity(toSave);
-          localStore_.lock();  // todavia no hemos iniciado sesion de verdad
-        } catch (const std::exception& e) {
-          qWarning() << "LocalStore: fallo preparando el almacen tras registrar:" << e.what();
-        }
-        break;
-      }
-      case MsgType::RegisterErr: {
-        setAuthInFlight(false);
-        Reader r(payload);
-        QString reason = QString::fromStdString(r.str());
-        setLoginError(reason);
-        logSystem(tr("Error de registro: %1").arg(reason));
-        break;
-      }
-      case MsgType::LoginOk: {
-        if (loggedIn_) break;
-        setLoginError("");
-        loggedIn_ = true;
-        myUsername_ = pendingLoginUsername_;
-        if (cryptoOwner_ != myUsername_) {
-          // Identidad y sesiones de otra cuenta usada antes en esta ventana:
-          // cifrar con ellas mezclaria las dos.
-          crypto_ = CryptoEngine();
-          cryptoOwner_ = myUsername_;
-        }
-        setLoggedInUiState(true);
-        connectedAsLabel_->setText(tr("Conectado como: %1").arg(QString::fromStdString(myUsername_)));
-        logSystem(tr("Sesion iniciada como %1.").arg(QString::fromStdString(myUsername_)));
-        stack_->setCurrentWidget(chatPage_);
-
-        // Se registra ANTES de loadHistoryFromStore() (mas abajo) para que
-        // siempre quede como segunda entrada fija, justo despues de
-        // "Sistema" -- ensureConversationListed no reordena nada despues
-        // de la primera vez que se anade una clave.
-        ensureConversationListed(myUsername_, tr("Tú"));
-
-        UnlockResult unlockResult = localStore_.unlock(myUsername_, pendingLoginPassword_);
-        pendingLoginPassword_.assign(pendingLoginPassword_.size(), '\0');
-        pendingLoginPassword_.clear();
-
-        if (unlockResult == UnlockResult::WrongPassword) {
-          logSystem(
-              tr("No se pudo desbloquear el almacen local (¿cambiaste la contrasena de cuenta "
-                 "desde otro dispositivo?). Esta sesion no se guardara."));
-        } else if (unlockResult == UnlockResult::LoadedExisting) {
-          // El login ya tuvo exito y la pantalla ya cambio a la de chat --
-          // un problema al restaurar el almacen local (por ejemplo un
-          // almacen de una version anterior con datos que ya no se pueden
-          // leer) no debe echar abajo la sesion, solo degradar a "sin
-          // historial/sesiones restauradas por esta vez".
-          try {
-            auto persisted = localStore_.loadIdentity();
-            if (persisted) {
-              templar::crypto::Identity restoredIdentity(persisted->ed, persisted->x);
-              crypto_.restoreIdentity(restoredIdentity, persisted->signedPrekey,
-                                      persisted->signedPrekeySig);
-            }
-            for (const std::string& peer : localStore_.listSessionPeers()) {
-              auto session = localStore_.loadSession(peer);
-              if (session) crypto_.importSession(peer, *session);
-            }
-            pendingBlobDownloads_.clear();
-            for (const auto& rec : localStore_.loadPendingBlobDownloads()) {
-              PendingBlobDownload pending;
-              pending.originKey = rec.originKey;
-              pending.sender = rec.sender;
-              pending.filename = QString::fromStdString(rec.filename);
-              pending.fileSize = rec.fileSize;
-              if (rec.fileKey.size() == templar::crypto::kFileKeyBytes &&
-                  rec.fileHeader.size() == templar::crypto::kFileHeaderBytes) {
-                std::copy(rec.fileKey.begin(), rec.fileKey.end(), pending.key.begin());
-                std::copy(rec.fileHeader.begin(), rec.fileHeader.end(), pending.header.begin());
-                pendingBlobDownloads_[rec.blobId] = std::move(pending);
-              }
-            }
-            knownGroupKeys_.clear();
-            for (const std::string& groupId : localStore_.loadKnownGroupKeys()) {
-              knownGroupKeys_.insert(groupId);
-            }
-            loadHistoryFromStore();
-            loadUnreadCountsFromStore();
-            logSystem(tr("Almacen local desbloqueado: identidad, sesiones e historial restaurados."));
-          } catch (const std::exception& e) {
-            logSystem(tr("No se pudo restaurar el almacen local por completo: %1")
-                          .arg(QString::fromUtf8(e.what())));
-          }
-        } else {  // CreatedNew
-          PersistedIdentity toSave;
-          toSave.ed = crypto_.identity().signingKeys();
-          toSave.x = crypto_.identity().exchangeKeys();
-          toSave.signedPrekey = crypto_.signedPrekey();
-          toSave.signedPrekeySig = crypto_.signedPrekeySignature();
-          localStore_.saveIdentity(toSave);
-        }
-        ensureOneTimePrekeys();
-        break;
-      }
-      case MsgType::LoginErr: {
-        setAuthInFlight(false);
-        Reader r(payload);
-        QString reason = QString::fromStdString(r.str());
-        setLoginError(reason);
-        logSystem(tr("Error de inicio de sesion: %1").arg(reason));
-        break;
-      }
-      case MsgType::PrekeyBundle: {
-        outbox_.handleBundle(payload);
-        break;
-      }
-      case MsgType::PrekeyBundleErr: {
-        Reader r(payload);
-        outbox_.handleBundleError(QString::fromStdString(r.str()));
-        break;
-      }
       case MsgType::UploadBlobBeginOk: {
         if (!outgoingTransfer_) break;
         Reader r(payload);
@@ -2127,81 +2087,6 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
         onBlobNotFound(blobId, reason);
         break;
       }
-      case MsgType::DeliverMsg: {
-        Reader r(payload);
-        uint32_t mailboxId = r.u32();
-        std::string sender = r.str();
-        bool isFirst = r.u8() != 0;
-        Bytes senderIdentityPkX25519 = r.blob();
-        Bytes senderEphemeralPk = r.blob();
-        Bytes ciphertext = r.blob();
-        Bytes usedOneTimePrekeyPub = r.blob();
-        auto sentAt = static_cast<qint64>(r.u64());
-
-        // En su propio try: el Ack de abajo se manda aunque falle. Sin el, un
-        // mensaje que no se puede descifrar volvia en cada inicio de sesion.
-        try {
-          Bytes plaintext;
-          if (isFirst) {
-            auto otpk = takeMatchingOneTimePrekey(usedOneTimePrekeyPub);
-            plaintext = crypto_.decryptFirst(sender, senderIdentityPkX25519, senderEphemeralPk,
-                                             ciphertext, otpk ? &*otpk : nullptr);
-          } else {
-            plaintext = crypto_.decryptNext(sender, ciphertext);
-          }
-
-          DecodedPayload decoded = MessagePayload::decode(plaintext);
-          switch (decoded.kind) {
-            case PayloadKind::Text:
-            case PayloadKind::TextReply: {
-              trySaveSession(sender);
-              logChat(sender, LineKind::Peer, QString::fromStdString(sender),
-                     QString::fromStdString(decoded.text), /*rawHtml=*/false,
-                     /*persistText=*/QString(), sentAt,
-                     QString::fromStdString(decoded.replyToSender),
-                     QString::fromStdString(decoded.replyToText));
-              if (sender != activeConversation_) markUnread(sender);
-              if (trayIcon_ && shouldNotify()) {
-                // Contenido generico a proposito: el texto real no aparece en
-                // la notificacion del sistema operativo (puede verse en la
-                // pantalla de bloqueo o quedar en el historial).
-                trayIcon_->showMessage(QString::fromStdString(sender), tr("Nuevo mensaje"),
-                                       QSystemTrayIcon::Information, 4000);
-              }
-              break;
-            }
-            case PayloadKind::FileBlobPointer:
-              trySaveSession(sender);
-              onFileBlobPointerReceived(sender, sender, decoded.blobId,
-                                        QString::fromStdString(decoded.filename), decoded.fileSize,
-                                        decoded.fileKey, decoded.fileHeader, sentAt);
-              if (trayIcon_ && shouldNotify()) {
-                trayIcon_->showMessage(QString::fromStdString(sender), tr("Nuevo archivo"),
-                                       QSystemTrayIcon::Information, 4000);
-              }
-              break;
-            case PayloadKind::FileMeta:
-            case PayloadKind::FileChunk:
-            case PayloadKind::FileEnd:
-              // Formato viejo (archivo trocito a trocito por el Double
-              // Ratchet) -- ya no se genera, pero un mensaje de este tipo
-              // podria seguir en el buzon de alguien que no ha hecho login
-              // desde antes del cambio. Se ignora sin romper nada (llegar
-              // aqui solo significa perder ese archivo concreto, no el resto
-              // de la conversacion).
-              trySaveSession(sender);
-              break;
-          }
-        } catch (const std::exception& e) {
-          logSystem(tr("No se pudo descifrar un mensaje de '%1': %2")
-                        .arg(QString::fromStdString(sender), QString::fromUtf8(e.what())));
-        }
-
-        Writer ack;
-        ack.u32(mailboxId);
-        net_.sendFrame(MsgType::Ack, ack.take());
-        break;
-      }
       case MsgType::PresenceUpdate: {
         Reader r(payload);
         std::string username = r.str();
@@ -2209,6 +2094,12 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
         if (QListWidgetItem* item = findConversationItem(username)) {
           item->setIcon(presenceIcon(online));
         }
+        if (online) {
+          onlinePeers_.insert(username);
+        } else {
+          onlinePeers_.erase(username);
+        }
+        if (username == activeConversation_) updateChatHeader();
         break;
       }
       case MsgType::GroupCreated: {
@@ -2233,7 +2124,6 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
         }
 
         ensureConversationListed(groupId, QString::fromStdString(name));
-        if (QListWidgetItem* item = findConversationItem(groupId)) item->setIcon(QIcon());
         selectConversation(groupId);
         logSystem(tr("Grupo '%1' creado.").arg(QString::fromStdString(name)));
 
@@ -2255,6 +2145,11 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
         onGroupInviteReceived(inviteId, groupName, inviter);
         break;
       }
+      case MsgType::GroupInviteResolved: {
+        Reader r(payload);
+        removeInvite(r.u32());
+        break;
+      }
       case MsgType::GroupMemberJoined: {
         Reader r(payload);
         std::string groupId = r.str();
@@ -2270,7 +2165,7 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
             logChat(groupId, LineKind::System, QString(),
                    tr("%1 se unio al grupo.").arg(QString::fromStdString(username)));
           }
-          if (groupId == activeConversation_) updateGroupHeader();
+          if (groupId == activeConversation_) updateChatHeader();
         }
         break;
       }
@@ -2290,7 +2185,7 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
             members.erase(std::remove(members.begin(), members.end(), username), members.end());
             logChat(groupId, LineKind::System, QString(),
                    tr("%1 fue expulsado del grupo.").arg(QString::fromStdString(username)));
-            if (groupId == activeConversation_) updateGroupHeader();
+            if (groupId == activeConversation_) updateChatHeader();
           }
         }
         break;
@@ -2311,67 +2206,8 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
           it->second.adminUsername = currentAdmin;
           logChat(groupId, LineKind::System, QString(),
                  tr("%1 salio del grupo.").arg(QString::fromStdString(username)));
-          if (groupId == activeConversation_) updateGroupHeader();
+          if (groupId == activeConversation_) updateChatHeader();
         }
-        break;
-      }
-      case MsgType::DeliverGroupMsg: {
-        Reader r(payload);
-        uint32_t mailboxId = r.u32();
-        std::string groupId = r.str();
-        std::string sender = r.str();
-        bool isFirst = r.u8() != 0;
-        Bytes senderIdentityPkX25519 = r.blob();
-        Bytes senderEphemeralPk = r.blob();
-        Bytes ciphertext = r.blob();
-        Bytes usedOneTimePrekeyPub = r.blob();
-        auto sentAt = static_cast<qint64>(r.u64());
-
-        // En su propio try: el Ack de abajo se manda aunque falle. Sin el, un
-        // mensaje que no se puede descifrar volvia en cada inicio de sesion.
-        try {
-          Bytes plaintext;
-          if (isFirst) {
-            auto otpk = takeMatchingOneTimePrekey(usedOneTimePrekeyPub);
-            plaintext = crypto_.decryptFirst(sender, senderIdentityPkX25519, senderEphemeralPk,
-                                             ciphertext, otpk ? &*otpk : nullptr);
-          } else {
-            plaintext = crypto_.decryptNext(sender, ciphertext);
-          }
-          trySaveSession(sender);
-
-          DecodedPayload decoded = MessagePayload::decode(plaintext);
-          if (decoded.kind == PayloadKind::Text || decoded.kind == PayloadKind::TextReply) {
-            logChat(groupId, LineKind::Peer, QString::fromStdString(sender),
-                   QString::fromStdString(decoded.text), /*rawHtml=*/false, /*persistText=*/QString(),
-                   sentAt, QString::fromStdString(decoded.replyToSender),
-                   QString::fromStdString(decoded.replyToText));
-            if (groupId != activeConversation_) markUnread(groupId);
-            if (trayIcon_ && shouldNotify()) {
-              trayIcon_->showMessage(displayLabelFor(groupId),
-                                     tr("Nuevo mensaje de %1").arg(QString::fromStdString(sender)),
-                                     QSystemTrayIcon::Information, 4000);
-            }
-          } else if (decoded.kind == PayloadKind::FileBlobPointer) {
-            onFileBlobPointerReceived(groupId, sender, decoded.blobId,
-                                      QString::fromStdString(decoded.filename), decoded.fileSize,
-                                      decoded.fileKey, decoded.fileHeader, sentAt);
-            if (trayIcon_ && shouldNotify()) {
-              trayIcon_->showMessage(displayLabelFor(groupId),
-                                     tr("Nuevo archivo de %1").arg(QString::fromStdString(sender)),
-                                     QSystemTrayIcon::Information, 4000);
-            }
-          }
-          // FileMeta/FileChunk/FileEnd (formato viejo): se ignoran, ver el
-          // comentario equivalente en el case DeliverMsg.
-        } catch (const std::exception& e) {
-          logSystem(tr("No se pudo descifrar un mensaje de grupo de '%1': %2")
-                        .arg(QString::fromStdString(sender), QString::fromUtf8(e.what())));
-        }
-
-        Writer ack;
-        ack.u32(mailboxId);
-        net_.sendFrame(MsgType::Ack, ack.take());
         break;
       }
       case MsgType::MyGroups: {
@@ -2400,7 +2236,6 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
             }
           }
           ensureConversationListed(info.id, QString::fromStdString(info.name));
-          if (QListWidgetItem* item = findConversationItem(info.id)) item->setIcon(QIcon());
           updateSidebarUnreadStyle(info.id);
         }
 
@@ -2414,7 +2249,7 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
           removeGroupFromSidebar(it->first);
           it = groups_.erase(it);
         }
-        updateGroupHeader();
+        updateChatHeader();
         break;
       }
       case MsgType::LookupUserResult: {
@@ -2425,9 +2260,10 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
         if (exists) {
           ensureConversationListed(username, QString::fromStdString(username));
           selectConversation(username);
-        } else {
-          QMessageBox::warning(this, tr("Nuevo chat"),
-                               tr("El usuario '%1' no existe.").arg(QString::fromStdString(username)));
+          if (newChatDialog_) newChatDialog_->accept();
+        } else if (newChatDialog_) {
+          newChatDialog_->showError(
+              tr("El usuario '%1' no existe.").arg(QString::fromStdString(username)));
         }
         break;
       }
@@ -2435,11 +2271,7 @@ void MainWindow::onFrameReceived(MsgType type, Bytes payload) {
         Reader r(payload);
         std::string context = r.str();
         QString message = QString::fromStdString(r.str());
-        // "envio" llega tambien por un chat normal (p.ej. buzon lleno) y el
-        // mensaje del servidor ya se explica solo.
-        logSystem(context == "envio"
-                      ? message
-                      : tr("Error de grupo (%1): %2").arg(QString::fromStdString(context), message));
+        logSystem(tr("Error de grupo (%1): %2").arg(QString::fromStdString(context), message));
         break;
       }
       default:

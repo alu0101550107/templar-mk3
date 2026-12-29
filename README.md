@@ -34,10 +34,13 @@ abajo) -- no esta pensado como un servicio publico abierto a cualquiera.
   Android, una foto descargada se guarda en la Galeria y el resto de
   archivos en Descargas (via MediaStore, Android 10+), visibles para
   cualquier otra app -- no solo dentro de Templar.
+- **Varios dispositivos por cuenta** (hasta 10): lo que envias o lees en uno se ve
+  en los demas. Uno nuevo necesita la contrasena y un codigo que se escribe en otro
+  que ya tengas, y recibe el historial cifrado (ver
+  [docs/07-dispositivos.md](docs/07-dispositivos.md)).
 - **Chat contigo mismo** ("notas"), siempre la segunda conversacion de la
-  lista (justo despues de "Sistema") -- es puramente local, no pasa por el
-  servidor ni se cifra (no hay a quien ocultarselo), asi que funciona sin
-  conexion y sobrevive a un reinicio del servidor.
+  lista (justo despues de "Sistema"): se guarda en local y se copia, cifrado, a tus
+  otros dispositivos.
 - **Persistencia local cifrada**: identidad, sesiones y todo el historial se
   guardan en disco cifrados con la contrasena de la cuenta (Argon2id +
   XChaCha20-Poly1305) -- si el servidor se resetea o pierdes la conexion, el
@@ -184,15 +187,6 @@ interferir con tu servidor real):
 
 ## Limitaciones conocidas
 
-- **Sin sincronizacion entre dispositivos**: cada instalacion tiene su propia
-  identidad criptografica. Usar la misma cuenta en dos maquinas (p.ej.
-  escritorio y movil) no comparte historial ni sesiones -- cada una arranca
-  con una identidad nueva, y los mensajes cifrados para la identidad vieja
-  de esa cuenta dejan de poder descifrarse ahi hasta reiniciar el
-  intercambio de claves con cada contacto. Anadir soporte de verdad para
-  varios dispositivos por cuenta implicaria repensar el modelo de
-  identidad/sesiones (una identidad distinta por dispositivo, con
-  reparto/fan-out por dispositivo ademas de por miembro de grupo).
 - **Sin editar ni borrar mensajes ya enviados.**
 - **Registro sigue siendo abierto** (con límite de tasa por IP, pero sin
   invitación ni aprobación) -- suficiente para un grupo pequeño no publicado

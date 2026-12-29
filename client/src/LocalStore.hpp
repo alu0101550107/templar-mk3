@@ -52,29 +52,21 @@ struct HistoryLine {
   // (recortada) del mensaje original -- ver MessagePayload::TextReply.
   std::string replyToSender;
   std::string replyToText;
+  // Identifica el mensaje, igual en todos los dispositivos de la cuenta: asi el
+  // que llega por dos caminos (en vivo y con el historial copiado) sale una vez.
+  std::string uid;
 };
 
-// Un puntero a archivo recibido y todavia sin descargar, persistido para
-// que el enlace "Descargar" siga funcionando tras cerrar y reabrir la app
-// (antes solo vivia en memoria -- ver el historial de PendingBlobDownload
-// en MainWindow.hpp/ClientController.hpp). Se borra de aqui en cuanto la
-// descarga termina (con exito o sin el, ver onBlobEndReceived/
-// onBlobNotFound) -- si nunca se descarga, se queda hasta que el blob
-// caduque en el servidor (30 dias) y una futura descarga falle con
-// BlobNotFound, momento en el que tambien se borra.
-struct PendingBlobDownloadRecord {
-  std::string blobId;
-  std::string originKey;
-  std::string sender;
-  std::string filename;
-  uint64_t fileSize;
-  Bytes fileKey;
-  Bytes fileHeader;
+// La cuenta vista desde este dispositivo.
+struct PersistedAccount {
+  templar::crypto::Ed25519KeyPair key;  // la misma en todos los de la cuenta
+  Bytes card;                           // crypto::DeviceCard de este dispositivo
+  Bytes token;                          // con el que el servidor lo reconoce
 };
 
-// Un archivo enviado o recibido en una conversacion. A diferencia de
-// PendingBlobDownloadRecord no se borra al descargarlo: es lo que lista la
-// ficha del chat (Multimedia y Documentos).
+// Un archivo enviado o recibido en una conversacion. Es lo que
+// lista la ficha del chat (Multimedia y Documentos) y lo que hay detras de cada
+// enlace "Descargar".
 struct AttachmentRecord {
   int64_t id = 0;
   std::string conversationKey;
@@ -102,20 +94,39 @@ struct AttachmentRecord {
 // proposito -- ver discusion de diseno -- en vez de pedir una passphrase
 // local aparte). Se vuelve a cifrar y escribir a disco tras cada mutacion.
 //
-// LIMITACION CONOCIDA: no hay sincronizacion entre dispositivos. Si este
-// archivo se pierde, o la cuenta se usa por primera vez en otra maquina,
-// ese dispositivo arranca con una identidad nueva (ver CreatedNew) y las
-// conversaciones con peers que ya tenian la identidad vieja dejan de
-// descifrar hasta reiniciar el intercambio.
+// Cada dispositivo tiene el suyo, con su propia identidad. Lo unico comun a
+// todos los de una cuenta es la clave de PersistedAccount.
 class LocalStore {
  public:
-  LocalStore() = default;
+  // La carpeta de datos se fija aqui: la de la aplicacion en este momento.
+  LocalStore();
   ~LocalStore();
 
   LocalStore(const LocalStore&) = delete;
   LocalStore& operator=(const LocalStore&) = delete;
 
+  // Agrupa varios cambios en un solo volcado a disco. commit() lanza si no se
+  // pudo guardar; sin commit() se intenta igualmente al salir, sin lanzar.
+  class Batch {
+   public:
+    explicit Batch(LocalStore& store) : store_(store) { ++store_.batchDepth_; }
+    ~Batch();
+    Batch(const Batch&) = delete;
+    Batch& operator=(const Batch&) = delete;
+    void commit();
+
+   private:
+    LocalStore& store_;
+    bool open_ = true;
+  };
+
+  bool exists(const std::string& username) const;
+
   UnlockResult unlock(const std::string& username, const std::string& password);
+
+  // Como resetAndUnlock, pero lo que hubiera se aparta en vez de borrarse: es
+  // un almacen que esta contrasena no abre.
+  void setAsideAndUnlock(const std::string& username, const std::string& password);
 
   // Borra cualquier almacen local previo para este usuario y crea uno
   // nuevo vacio. Se usa tras un REGISTRO exitoso: una cuenta recien
@@ -133,13 +144,33 @@ class LocalStore {
   bool isUnlocked() const { return db_ != nullptr; }
 
   // --- Identidad ---
-  void saveIdentity(const PersistedIdentity& identity);
+  // Claves nuevas para este dispositivo (cuenta recien creada o recien
+  // vinculado): las sesiones de las anteriores ya no sirven y se borran. El
+  // historial se queda.
+  void saveDeviceKeys(const PersistedIdentity& identity, const PersistedAccount& account);
   std::optional<PersistedIdentity> loadIdentity();
+  std::optional<PersistedAccount> loadAccount();
 
-  // --- Sesiones de Double Ratchet (blob opaco: ver DoubleRatchet::serialize) ---
-  void saveSession(const std::string& peer, const Bytes& ratchetState);
-  std::optional<Bytes> loadSession(const std::string& peer);
-  std::vector<std::string> listSessionPeers();
+  // --- Clave de cuenta de cada contacto ---
+  // La primera que se ve se da por buena; si un dia cambia, se avisa.
+  std::optional<Bytes> contactKey(const std::string& username);
+  void setContactKey(const std::string& username, const Bytes& accountPk);
+  std::vector<std::pair<std::string, Bytes>> contactKeys();
+
+  // --- Sesiones (blob opaco: ver CryptoEngine::exportPeer) ---
+  struct PeerState {
+    std::string username;
+    uint32_t device;
+    Bytes state;
+  };
+  void savePeer(const std::string& username, uint32_t device, const Bytes& state);
+  std::vector<PeerState> loadPeers();
+
+  // --- Mensajes ya procesados ---
+  // El servidor repite los que no le consta que se hayan recibido, y con el
+  // ratchet no se pueden descifrar dos veces.
+  bool wasProcessed(uint32_t mailboxId);
+  void markProcessed(uint32_t mailboxId);
 
   // --- Historial de conversaciones ---
   // conversationKey: username del peer, o "" para el log de sistema.
@@ -151,14 +182,17 @@ class LocalStore {
   // desconectado cuando se envio).
   void appendHistoryLine(const std::string& conversationKey, int kind, const std::string& who,
                          const std::string& text, bool rawHtml = false, int64_t createdAt = 0,
-                         const std::string& replyToSender = "", const std::string& replyToText = "");
+                         const std::string& replyToSender = "", const std::string& replyToText = "",
+                         const std::string& uid = "");
+  bool hasMessage(const std::string& uid);
   std::vector<HistoryLine> loadHistory(const std::string& conversationKey);
   std::vector<std::string> listConversationKeys();
 
-  // --- Punteros a archivo recibidos y pendientes de descargar ---
-  void savePendingBlobDownload(const PendingBlobDownloadRecord& rec);
-  void deletePendingBlobDownload(const std::string& blobId);
-  std::vector<PendingBlobDownloadRecord> loadPendingBlobDownloads();
+  // Para un dispositivo recien vinculado: lo mas reciente que quepa en maxBytes,
+  // en trozos de como mucho chunkBytes. Sin el registro de "Sistema" ni enlaces
+  // a archivos que solo estan en este dispositivo.
+  std::vector<Bytes> exportHistory(size_t maxBytes, size_t chunkBytes);
+  void importHistory(const Bytes& chunk);
 
   // --- Adjuntos de cada conversacion ---
   // Devuelve el id de la fila, o 0 si ese blob ya estaba registrado (gana el
@@ -168,6 +202,9 @@ class LocalStore {
   std::optional<AttachmentRecord> attachment(int64_t id);
   std::optional<AttachmentRecord> attachmentByBlob(const std::string& blobId);
   void setAttachmentLocalRef(int64_t id, const std::string& localRef);
+  // Un archivo propio que se guardo solo aqui y despues se ha subido.
+  void setAttachmentBlob(int64_t id, const std::string& blobId, const Bytes& fileKey,
+                         const Bytes& fileHeader);
   // Miniaturas, cada una en su archivo y cifrada con la misma clave: dentro de
   // la base de datos habria que volver a cifrarlas todas con cada mensaje.
   void saveThumbnail(int64_t id, const Bytes& image);
@@ -204,25 +241,29 @@ class LocalStore {
   void saveOneTimePrekeys(const std::vector<std::pair<Bytes, Bytes>>& keyPairs);
   size_t countOneTimePrekeys();
   std::vector<Bytes> listOneTimePrekeyPublics();
-  // Busca por clave publica, devuelve la privada y BORRA la fila si la
-  // encuentra. std::nullopt si no hay ninguna con esa clave publica (no
-  // deberia pasar en operacion normal -- indicaria un almacen local
-  // desincronizado del pool que el servidor cree que tenemos).
-  std::optional<Bytes> takeOneTimePrekeySecret(const Bytes& publicKey);
+  // Buscar y borrar van por separado: la privada solo se gasta si el mensaje que
+  // dice usarla es autentico.
+  std::optional<Bytes> oneTimePrekeySecret(const Bytes& publicKey);
+  void deleteOneTimePrekey(const Bytes& publicKey);
 
  private:
   std::string thumbnailDir() const { return filePath_ + ".mini"; }
   void ensureSchema();
   void migrateSchema();
+  void exec(const char* sql);
   void deriveKey(const std::string& password);
-  void persistToDisk();
+  void persistToDisk();  // aplazado si hay un Batch abierto
+  void writeToDisk();
   UnlockResult unlockCurrentFile(const std::string& password);
   // legacy: nombre que usaban las versiones anteriores (ver el .cpp).
   std::string filePathFor(const std::string& username, bool legacy = false) const;
 
   sqlite3* db_ = nullptr;
+  int batchDepth_ = 0;
+  bool dirty_ = false;
   std::array<unsigned char, 32> key_{};
   std::array<unsigned char, crypto_pwhash_SALTBYTES> salt_{};
+  std::string dir_;
   std::string filePath_;
 };
 

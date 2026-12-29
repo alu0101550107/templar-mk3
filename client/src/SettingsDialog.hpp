@@ -12,6 +12,8 @@ class QComboBox;
 
 namespace templar::client {
 
+class Messenger;
+
 // Dialogo de ajustes: colores del tema, tipografia, idioma de la interfaz,
 // y version instalada. No toca la cuenta ni la conexion -- eso vive en la
 // pantalla de login.
@@ -19,12 +21,14 @@ class SettingsDialog : public QDialog {
   Q_OBJECT
 
  public:
+  // messenger: para ver y quitar dispositivos de la cuenta; nullptr si no se
+  // ha iniciado sesion.
   // updateChecker: la MISMA instancia que MainWindow ya comprobo al
   // arrancar (ver MainWindow::updateChecker_) -- solo se lee aqui para
   // mostrar el enlace, este dialogo nunca dispara una comprobacion de red
   // por su cuenta.
   explicit SettingsDialog(const Theme& current, const templar::UpdateChecker& updateChecker,
-                          QWidget* parent = nullptr);
+                          Messenger* messenger, QWidget* parent = nullptr);
 
   Theme resultTheme() const { return theme_; }
   // Idioma elegido en el desplegable -- MainWindow compara contra
@@ -38,6 +42,7 @@ class SettingsDialog : public QDialog {
   void pickColor(QColor Theme::*field, QPushButton* swatch);
   void applySwatchColor(QPushButton* swatch, const QColor& color);
   void restoreDefaults();
+  void addDevices(QVBoxLayout* layout, Messenger* messenger);
 
   Theme theme_;
   Language language_;

@@ -1,9 +1,14 @@
 #pragma once
 
+#include <cstdint>
+#include <deque>
+#include <map>
+#include <optional>
 #include <string>
-#include <unordered_map>
+#include <vector>
 
 #include "templar/Wire.hpp"
+#include "templar/crypto/Device.hpp"
 #include "templar/crypto/DoubleRatchet.hpp"
 #include "templar/crypto/Identity.hpp"
 #include "templar/crypto/X3DH.hpp"
@@ -12,81 +17,93 @@ namespace templar::client {
 
 using templar::proto::Bytes;
 
-struct OutboundFirstMessage {
-  Bytes senderIdentityPkX25519;
-  Bytes senderEphemeralPk;
+struct DeviceAddress {
+  std::string user;
+  uint32_t device = 0;
+  auto operator<=>(const DeviceAddress&) const = default;
+};
+
+// Un mensaje cifrado para (o recibido de) un dispositivo. Los tres campos del
+// medio son la cabecera X3DH: van en todos los mensajes hasta que el otro
+// conteste, para que pueda leerlos aunque el primero se pierda.
+struct SealedMessage {
+  bool first = false;
+  Bytes card;
+  Bytes ephemeralPk;
+  Bytes oneTimePrekey;
   Bytes ciphertext;
 };
 
-// Mantiene la identidad criptográfica local y las sesiones ya establecidas
-// con cada peer -- cada sesión es un Double Ratchet completo (forward
-// secrecy y post-compromise security por mensaje), inicializado con la SK
-// que produce X3DH.
+// Identidad criptografica de ESTE dispositivo y sus sesiones Double Ratchet con
+// cada dispositivo ajeno.
 //
-// Por defecto genera una identidad nueva al construirse (para una cuenta
-// recién registrada); restoreIdentity()/restoreSession() permiten cargar
-// una identidad y sesiones ya existentes desde LocalStore, para sobrevivir
-// a reinicios del cliente.
+// Con uno puede haber varias sesiones a la vez: si los dos se escriben por
+// primera vez al mismo tiempo, cada uno empieza la suya. Se envia por la ultima
+// que ha funcionado al recibir, y al recibir se prueban todas.
 class CryptoEngine {
  public:
+  // Identidad nueva, para una cuenta o un dispositivo nuevos.
   CryptoEngine();
 
   const templar::crypto::Identity& identity() const { return identity_; }
   const templar::crypto::X25519KeyPair& signedPrekey() const { return signedPrekey_; }
   const Bytes& signedPrekeySignature() const { return signedPrekeySig_; }
 
-  // Reemplaza la identidad generada por el constructor con una cargada de
-  // LocalStore. Debe llamarse antes de cualquier encrypt/decrypt, y nunca
-  // despues de haber enviado ya un REGISTER con la identidad generada por
-  // defecto (romperia la correspondencia con lo publicado en el servidor).
   void restoreIdentity(const templar::crypto::Identity& identity,
                        const templar::crypto::X25519KeyPair& signedPrekey,
                        const Bytes& signedPrekeySig);
+  // La tarjeta firmada de este dispositivo: acompana a las sesiones nuevas.
+  void setCard(const Bytes& card) { card_ = card; }
 
-  bool hasSession(const std::string& peer) const;
+  // false si hace falta un bundle suyo antes de poder escribirle.
+  bool canEncrypt(const DeviceAddress& peer) const;
+  // El bundle y la tarjeta ya tienen que estar comprobados.
+  void startSession(const DeviceAddress& peer, const templar::crypto::PrekeyBundle& bundle,
+                    const templar::crypto::DeviceCard& card);
+  SealedMessage encrypt(const DeviceAddress& peer, const Bytes& plaintext);
 
-  // Vuelca el estado completo (claves de cadena, contadores, claves
-  // saltadas) de la sesion con `peer` para persistirlo en LocalStore.
-  // Lanza si no existe sesion con ese peer.
-  Bytes exportSession(const std::string& peer) const;
+  // Lanza si no se puede leer, sin alterar nada. oneTimePrekey: la pareja
+  // completa de message.oneTimePrekey, si se tiene. La tarjeta de un primer
+  // mensaje tiene que estar comprobada; que descifre demuestra que es suya.
+  Bytes decrypt(const DeviceAddress& peer, const SealedMessage& message,
+                const templar::crypto::X25519KeyPair* oneTimePrekey);
 
-  // Restaura una sesion previamente exportada (p.ej. cargada de
-  // LocalStore al reabrir el cliente). Sobreescribe cualquier sesion
-  // existente con ese peer.
-  void importSession(const std::string& peer, const Bytes& serializedRatchet);
+  // Sus mensajes ya no se entienden: el proximo que se le mande empezara una
+  // sesion nueva. Las de antes se conservan para leer lo que venga de camino.
+  void renew(const DeviceAddress& peer);
 
-  // El payload es siempre Bytes crudos, no necesariamente texto -- puede
-  // ser un ChatLine de texto o un fragmento de una transferencia de archivo,
-  // ambos con el mismo pequeño framing interno (ver MessagePayload). La
-  // criptografia no necesita saber cual de los dos es.
+  // Los dispositivos que se cree que tiene ahora una cuenta (los corrige el
+  // servidor con SendStatus::Stale).
+  std::vector<uint32_t> currentDevices(const std::string& user) const;
+  void setCurrentDevices(const std::string& user, const std::vector<uint32_t>& devices);
 
-  // Lado A: primer mensaje de una conversación nueva. Ejecuta X3DH contra el
-  // bundle de B (ya debe estar verificado -- ver PrekeyBundle::verify) y
-  // deja la sesión establecida para mensajes siguientes.
-  OutboundFirstMessage encryptFirst(const std::string& peer,
-                                    const templar::crypto::PrekeyBundle& bundle,
-                                    const Bytes& plaintext);
-
-  // Lado A: mensajes siguientes de una sesión ya establecida.
-  Bytes encryptNext(const std::string& peer, const Bytes& plaintext);
-
-  // Lado B: primer mensaje recibido de un peer nuevo. Completa X3DH con los
-  // datos que mandó A y deja la sesión establecida. `usedOneTimePrekey` es
-  // la pareja de claves cuya publica A dijo haber usado (o nullptr si A no
-  // tenia ninguna disponible) -- quien llama es responsable de localizarla
-  // en LocalStore por su clave publica y borrarla despues de un uso exitoso.
-  Bytes decryptFirst(const std::string& peer, const Bytes& senderIdentityPkX25519,
-                     const Bytes& senderEphemeralPk, const Bytes& ciphertext,
-                     const templar::crypto::X25519KeyPair* usedOneTimePrekey);
-
-  // Lado B: mensajes siguientes de una sesión ya establecida.
-  Bytes decryptNext(const std::string& peer, const Bytes& ciphertext);
+  Bytes exportPeer(const DeviceAddress& peer) const;
+  void importPeer(const DeviceAddress& peer, const Bytes& state);
 
  private:
+  struct Session {
+    templar::crypto::DoubleRatchet ratchet;
+    Bytes theirEphemeral{};  // si la empezo el otro: identifica sus primeros mensajes
+    // Si la empezamos nosotros y aun no ha contestado:
+    bool unanswered = false;
+    Bytes ephemeralPk{};
+    Bytes oneTimePrekey{};
+  };
+  struct Peer {
+    Bytes exchangePk;
+    bool current = true;
+    bool renew = false;
+    std::deque<Session> sessions;  // la primera es la activa
+  };
+  static constexpr size_t kMaxSessions = 5;
+
+  void addSession(Peer& peer, Session session);
+
   templar::crypto::Identity identity_;
   templar::crypto::X25519KeyPair signedPrekey_;
   Bytes signedPrekeySig_;
-  std::unordered_map<std::string, templar::crypto::DoubleRatchet> sessions_;
+  Bytes card_;
+  std::map<DeviceAddress, Peer> peers_;
 };
 
 }  // namespace templar::client

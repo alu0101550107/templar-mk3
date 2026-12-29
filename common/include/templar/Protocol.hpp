@@ -8,31 +8,47 @@
 namespace templar::proto {
 
 enum class MsgType : uint8_t {
+  // --- Cuentas y dispositivos ---
+  // Una cuenta puede tener varios dispositivos. Cada uno tiene sus claves, su
+  // buzon y un token secreto que, ademas de la contrasena, hace falta para
+  // entrar como el. "card" es una crypto::DeviceCard serializada.
+
+  // Cliente -> servidor: str username, str password, blob card, blob
+  // signedPrekeyPub, blob signedPrekeySig, blob token (32 bytes), str
+  // deviceName. Crea la cuenta con su primer dispositivo.
   Register = 1,
+  // u32 deviceId.
   RegisterOk = 2,
   RegisterErr = 3,
+  // str username, str password, blob token (vacio si este dispositivo no esta
+  // vinculado). Respuestas: LoginOk, LoginErr o LinkRequired.
   Login = 4,
+  // u32 deviceId.
   LoginOk = 5,
   LoginErr = 6,
+  // u32 n, n * blob: claves de un solo uso de este dispositivo.
   PublishOtpk = 7,
+  // str username, u32 n, n * u32 deviceId (n = 0: todos los que tenga).
   FetchPrekeyBundle = 8,
+  // str username, u32 n, y por cada uno: u32 deviceId, blob card, blob
+  // signedPrekeyPub, blob signedPrekeySig, blob oneTimePrekey (vacio si no
+  // quedan). Nunca incluye el dispositivo que pregunta.
   PrekeyBundle = 9,
+  // str username, str motivo.
   PrekeyBundleErr = 10,
-  // Cliente -> servidor: str recipientUsername, u8 isFirst, blob
-  // senderIdentityPkX25519, blob senderEphemeralPk, blob ciphertext, blob
-  // usedOneTimePrekeyPub. Los ultimos cuatro campos son vacios si !isFirst
-  // (no hace falta repetir el bootstrap X3DH en cada mensaje de una sesion
-  // ya establecida).
+  // blob messageId (16 bytes), str to, str groupId (vacio si es 1-a-1), u32
+  // onlyDevice (0 = todos), u8 quiet, u32 n, y por cada dispositivo de `to`:
+  // u32 deviceId, u8 isFirst, blob card, blob ephemeralPk, blob oneTimePrekey,
+  // blob ciphertext. Los tres del medio van vacios si !isFirst.
+  //
+  // Hay que cubrir exactamente los dispositivos de `to` (sin contar el que
+  // envia, si es la propia cuenta): si falta o sobra alguno no se entrega a
+  // ninguno y se responde Stale con la lista buena. Repetir un envio con el
+  // mismo messageId es inofensivo. quiet: no merece un aviso en el movil.
   SendMsg = 11,
-  // Servidor -> cliente: u32 mailboxId, str sender, u8 isFirst, blob
-  // senderIdentityPkX25519, blob senderEphemeralPk, blob ciphertext, blob
-  // usedOneTimePrekeyPub, u64 sentAt (epoch, segundos -- cuando el servidor
-  // recibio el SendMsg original, no cuando este DeliverMsg llega al
-  // destinatario: para un mensaje en cola mientras el destinatario estaba
-  // desconectado, esos dos momentos pueden diferir en horas o dias). Se
-  // manda igual en entrega en vivo (justo tras SendMsg) que al vaciar el
-  // buzon en el siguiente login (Router::flushMailbox) -- mismo formato en
-  // ambos casos, el cliente no distingue de donde vino.
+  // u32 mailboxId, str groupId, str sender, u32 senderDevice, u8 isFirst, blob
+  // card, blob ephemeralPk, blob oneTimePrekey, blob ciphertext, u64 sentAt
+  // (epoch de cuando el servidor lo recibio, no de cuando se entrega).
   DeliverMsg = 12,
   Ack = 13,
   // Cliente -> servidor: "avisame si el usuario X se conecta o desconecta".
@@ -45,11 +61,10 @@ enum class MsgType : uint8_t {
   PresenceUpdate = 15,
 
   // --- Grupos ---
-  // El cifrado sigue siendo puramente 1-a-1 (Double Ratchet por pareja): un
-  // mensaje de grupo se manda como N envios independientes, uno cifrado para
-  // cada miembro con el canal que ya existe (o se bootstrea) con esa persona.
-  // El servidor solo enruta y autoriza (solo el admin invita/expulsa, solo
-  // los miembros mandan/reciben); nunca ve texto plano.
+  // El cifrado sigue siendo 1-a-1: un mensaje de grupo se manda como un SendMsg
+  // por miembro, con el groupId puesto. El servidor solo enruta y autoriza
+  // (solo el admin invita/expulsa, solo los miembros mandan/reciben); nunca ve
+  // texto plano.
 
   // Cliente -> servidor: str name. El servidor genera un id opaco aleatorio,
   // crea el grupo con el emisor como admin y unico miembro inicial.
@@ -75,25 +90,16 @@ enum class MsgType : uint8_t {
   // Servidor -> cliente (a los miembros restantes online Y al expulsado, que
   // debe quitar el grupo de su barra lateral): str groupId, str username.
   GroupMemberKicked = 24,
-  // Cliente -> servidor: str groupId, str recipientUsername, u8 isFirst,
-  // blob senderIdentityPkX25519, blob senderEphemeralPk, blob ciphertext.
-  // El cliente manda una de estas por cada miembro del grupo (fan-out).
-  SendGroupMsg = 25,
-  // Servidor -> cliente: u32 mailboxId, str groupId, str sender, u8 isFirst,
-  // blob senderIdentityPkX25519, blob senderEphemeralPk, blob ciphertext,
-  // blob usedOneTimePrekeyPub, u64 sentAt (mismo significado que en
-  // DeliverMsg -- ver su comentario).
-  // Se responde con el mismo Ack{mailboxId} que ya existe para DeliverMsg.
-  DeliverGroupMsg = 26,
-  // Servidor -> cliente, una vez justo tras LoginOk: snapshot completo de
+  // 25 y 26 eran SendGroupMsg y DeliverGroupMsg: ahora los de grupo van en
+  // SendMsg y DeliverMsg.
+
+  // Servidor -> cliente, tras LoginOk y cuando otro dispositivo de la misma
+  // cuenta cambia algo: snapshot completo de
   // los grupos del usuario. u32 groupCount, y por cada uno: str groupId,
   // str name, str adminUsername, u32 memberCount, memberCount * str.
   MyGroups = 27,
   // Servidor -> cliente: fallo generico en una operacion de grupo (crear,
-  // invitar, expulsar). str context (p.ej. "invite"), str message. Tambien
-  // con context "envio" cuando un SendMsg/SendGroupMsg no se pudo encolar
-  // (p.ej. buzon del destinatario lleno): se reusa este tipo porque los
-  // clientes ya publicados saben mostrarlo.
+  // invitar, expulsar). str context (p.ej. "invite"), str message.
   GroupErr = 28,
   // Cliente -> servidor: str groupId. Cualquier miembro puede salir,
   // incluido el admin -- si el admin sale y quedan mas miembros, se
@@ -185,7 +191,64 @@ enum class MsgType : uint8_t {
   // conversationKey (usuario o groupId), str title (nombre a mostrar), str
   // sender. Los ids de mensaje son los mismos mailboxId de DeliverMsg.
   WatchEvent = 51,
+
+  // Respuesta a SendMsg: blob messageId, u8 SendStatus, u64 sentAt, u32 n,
+  // n * u32 deviceId (solo con Stale: los que tiene ahora), str motivo.
+  SendResult = 52,
+
+  // --- Vincular otro dispositivo ---
+  // El nuevo ensena un codigo y la persona lo escribe en uno que ya tenga. El
+  // codigo nunca pasa por el servidor, y con el se autentican las dos partes:
+  // ni el servidor puede hacerse pasar por el nuevo, ni por el que aprueba.
+
+  // Servidor -> cliente, en lugar de LoginOk: la contrasena es buena, pero este
+  // dispositivo no esta vinculado. u32 n: dispositivos de la cuenta conectados.
+  LinkRequired = 53,
+  // Nuevo -> servidor: blob exchangePk, blob signingPk, blob signedPrekeyPub,
+  // blob signedPrekeySig, blob token, str deviceName, blob linkPk, blob salt,
+  // blob mac.
+  LinkRequest = 54,
+  // Servidor -> dispositivos de la cuenta: u32 requestId, str deviceName, blob
+  // exchangePk, blob signingPk, blob linkPk, blob salt, blob mac.
+  LinkPending = 55,
+  // Dispositivo ya vinculado -> servidor: u32 requestId, blob card, blob
+  // ephemeralPk, blob package (cifrado con el codigo; el servidor no lo lee).
+  LinkApprove = 56,
+  // u32 requestId.
+  LinkReject = 57,
+  // Servidor -> nuevo: blob card, blob ephemeralPk, blob package. Despues
+  // el cliente entra con un Login normal por la misma conexion.
+  LinkApproved = 58,
+  // Servidor -> nuevo: str motivo.
+  LinkRejected = 59,
+  // Servidor -> dispositivos de la cuenta: esa peticion ya no esta pendiente.
+  // u32 requestId, u32 deviceId (0 si no se vinculo).
+  LinkResolved = 60,
+  // Tras LinkRequired, si ya no se tiene ninguno de los otros: blob card, blob
+  // signedPrekeyPub, blob signedPrekeySig, blob token, str deviceName. La
+  // cuenta empieza con claves nuevas y los demas dispositivos quedan fuera.
+  // Responde con RegisterOk o RegisterErr.
+  ResetAccount = 61,
+  ListDevices = 62,
+  // Tambien se manda solo tras LoginOk y cada vez que cambia: u32 n, y por cada
+  // uno u32 deviceId, str name, u64 createdAt, u64 lastSeen, u8 online.
+  DeviceList = 63,
+  // u32 deviceId.
+  RemoveDevice = 64,
+  // Servidor -> cliente: este dispositivo ya no pertenece a la cuenta.
+  DeviceRemoved = 65,
+  // Servidor -> cliente: u32 inviteId, contestada desde otro dispositivo.
+  GroupInviteResolved = 66,
 };
+
+enum class SendStatus : uint8_t { Ok = 0, Stale = 1, Error = 2 };
+
+constexpr size_t kMessageIdBytes = 16;
+constexpr size_t kDeviceTokenBytes = 32;
+constexpr size_t kMaxDevicesPerUser = 10;
+// Por dispositivo. Un SendMsg con el maximo de dispositivos cabe en el tope de
+// frame del servidor (Session::kMaxFrameLoggedIn).
+constexpr size_t kMaxCiphertextBytes = 256 * 1024;
 
 // Cota de seguridad: ningún mensaje legítimo del protocolo debería acercarse
 // a esto. Protege contra un peer que anuncie una longitud absurda para forzar

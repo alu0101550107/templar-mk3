@@ -18,6 +18,14 @@ struct Theme {
   QColor peerMessage;
   QColor systemMessage;
   QString fontFamily;
+  // En pixeles. Solo lo usa el escritorio: el movil tiene el suyo aparte.
+  int textSize = 15;
+
+  static constexpr int kMinTextSize = 12;
+  static constexpr int kMaxTextSize = 24;
+  // Botones y listas no crecen mas alla de lo que cabe; el texto del chat si.
+  int uiSize() const { return textSize < 18 ? textSize : 18; }
+  int smallSize() const { return uiSize() > 14 ? uiSize() - 3 : 11; }
 
   static Theme defaults();
 

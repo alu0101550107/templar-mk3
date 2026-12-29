@@ -4,6 +4,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPushButton>
 #include <QVBoxLayout>
 
 namespace templar::client {
@@ -32,6 +33,9 @@ CreateGroupDialog::CreateGroupDialog(const QStringList& contacts, QWidget* paren
 
   auto* buttonBox = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
   buttonBox->setObjectName("groupDialogButtons");
+  buttonBox->button(QDialogButtonBox::Ok)->setText(tr("Crear"));
+  buttonBox->button(QDialogButtonBox::Ok)->setProperty("filled", true);
+  buttonBox->button(QDialogButtonBox::Cancel)->setText(tr("Cancelar"));
   connect(buttonBox, &QDialogButtonBox::accepted, this, &QDialog::accept);
   connect(buttonBox, &QDialogButtonBox::rejected, this, &QDialog::reject);
   layout->addWidget(buttonBox);

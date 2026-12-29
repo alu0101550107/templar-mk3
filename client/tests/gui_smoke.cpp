@@ -14,7 +14,6 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QListWidgetItem>
-#include <QMessageBox>
 #include <QProgressBar>
 #include <QPushButton>
 #include <QStandardPaths>
@@ -26,6 +25,7 @@
 #include <stdexcept>
 
 #include "MainWindow.hpp"
+#include "NewChatDialog.hpp"
 #include "NewChatHelper.hpp"
 #include "templar/crypto/Identity.hpp"
 
@@ -92,7 +92,6 @@ int main(int argc, char* argv[]) {
     for (MainWindow* w : {&alice, &bob}) {
       find<QLineEdit>(w, "hostEdit")->setText("127.0.0.1");
       find<QLineEdit>(w, "portEdit")->setText(port);
-      find<QPushButton>(w, "connectButton")->click();
     }
     QTest::qWait(500);
 
@@ -107,8 +106,6 @@ int main(int argc, char* argv[]) {
     QTest::qWait(500);
 
     // --- Iniciar sesion ---
-    clickWhenEnabled(&alice, "loginButton");
-    clickWhenEnabled(&bob, "loginButton");
     (void)waitForChatPage(&alice);
     (void)waitForChatPage(&bob);
     QTest::qWait(500);
@@ -116,16 +113,14 @@ int main(int argc, char* argv[]) {
     check(find<QTextEdit>(&alice, "chatView") != nullptr, "alice debe tener la pantalla de chat");
 
     // --- Un usuario que no existe no debe crear chat: aviso, no entrada ---
-    // El aviso es un QMessageBox modal -- se cierra desde un QTimer, y se
-    // anota si llego a aparecer.
+    // Lo dice el propio dialogo, que sigue abierto para corregir el nombre.
     bool warningShown = false;
-    QTimer::singleShot(600, [&warningShown] {
-      for (QWidget* w : QApplication::topLevelWidgets()) {
-        if (auto* box = qobject_cast<QMessageBox*>(w)) {
-          warningShown = box->text().contains("no_such_user_xyz");
-          box->accept();
-        }
-      }
+    QTimer::singleShot(900, [&warningShown, &alice] {
+      auto* dialog = alice.findChild<NewChatDialog*>();
+      if (!dialog) return;
+      auto* error = dialog->findChild<QLabel*>("newChatErrorLabel");
+      warningShown = error->isVisible() && error->text().contains("no_such_user_xyz");
+      dialog->reject();
     });
     startChatViaDialog(&alice, "no_such_user_xyz");
     QTest::qWait(1000);

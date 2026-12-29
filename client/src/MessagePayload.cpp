@@ -37,6 +37,34 @@ Bytes MessagePayload::encodeFileBlobPointer(const std::string& blobId, const std
   return w.take();
 }
 
+Bytes MessagePayload::encodeSyncSent(const std::string& conversation, bool isGroup,
+                                     uint64_t sentAt, const Bytes& payload) {
+  Writer w;
+  w.u8(static_cast<uint8_t>(PayloadKind::SyncSent));
+  w.str(conversation);
+  w.u8(isGroup ? 1 : 0);
+  w.u64(sentAt);
+  w.blob(payload);
+  return w.take();
+}
+
+Bytes MessagePayload::encodeSyncRead(const std::string& conversation) {
+  Writer w;
+  w.u8(static_cast<uint8_t>(PayloadKind::SyncRead));
+  w.str(conversation);
+  return w.take();
+}
+
+Bytes MessagePayload::encodeSyncHistory(const Bytes& data, bool last) {
+  Writer w;
+  w.u8(static_cast<uint8_t>(PayloadKind::SyncHistory));
+  w.u8(last ? 1 : 0);
+  w.blob(data);
+  return w.take();
+}
+
+Bytes MessagePayload::encodeNop() { return {static_cast<uint8_t>(PayloadKind::Nop)}; }
+
 DecodedPayload MessagePayload::decode(const Bytes& payload) {
   if (payload.empty()) {
     throw std::runtime_error("MessagePayload: payload vacio");
@@ -72,6 +100,21 @@ DecodedPayload MessagePayload::decode(const Bytes& payload) {
       out.fileSize = r.u64();
       out.fileKey = r.blob();
       out.fileHeader = r.blob();
+      break;
+    case PayloadKind::SyncSent:
+      out.conversation = r.str();
+      out.isGroup = r.u8() != 0;
+      out.sentAt = r.u64();
+      out.inner = r.blob();
+      break;
+    case PayloadKind::SyncRead:
+      out.conversation = r.str();
+      break;
+    case PayloadKind::SyncHistory:
+      out.last = r.u8() != 0;
+      out.inner = r.blob();
+      break;
+    case PayloadKind::Nop:
       break;
     default:
       throw std::runtime_error("MessagePayload: tipo de payload desconocido (mensaje corrupto?)");

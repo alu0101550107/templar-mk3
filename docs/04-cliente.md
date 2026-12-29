@@ -71,13 +71,27 @@ del programa escucha:
 Una conexion muerta se detecta con keepalive TCP y `TCP_USER_TIMEOUT`; el
 handshake tiene 15 s de limite.
 
-## OutboundQueue: una sola cola de salida
+## Messenger: lo comun a los dos clientes
+
+`client/src/Messenger.hpp`/`.cpp`. Entre la red y la pantalla: registrarse, entrar,
+vincular dispositivos, cifrar, descifrar y mantener iguales todos los dispositivos
+de una persona. `MainWindow` y `ClientController` le pasan cada frame
+(`handleFrame`) y solo se ocupan de los que no son suyos; para lo demas escuchan
+sus señales (`messageReady`, `readElsewhere`, `linkRequired`...).
+
+Al recibir, el mensaje, el estado de la sesion que lo descifro y la marca de
+"procesado" se guardan en un solo volcado (`LocalStore::Batch`) antes de mandar el
+`Ack`: un corte en medio ni lo pierde ni lo repite.
+
+Ver [07-dispositivos.md](07-dispositivos.md).
+
+## OutboundQueue: la cola de salida
 
 `client/src/OutboundQueue.hpp`/`.cpp`. Todo lo que se cifra pasa por aqui, en
-orden. Si no hay sesion con el destinatario, la cola pide su bundle y espera:
-como `PrekeyBundle` no dice de quien es, solo puede haber una peticion en
-curso. Asi dos mensajes seguidos a un contacto nuevo salen los dos, y un
-grupo con varios miembros nuevos no mezcla sus bundles.
+orden, con una cola por destinatario. Si falta la sesion con alguno de sus
+dispositivos, pide el bundle y espera. Un mensaje sale de la cola cuando el
+servidor lo confirma: tras un corte se reenvia **el mismo sobre**, con el mismo
+identificador, y el servidor descarta el repetido.
 
 ## AttachmentLink: el historial guardado no es HTML de fiar
 
@@ -88,21 +102,17 @@ como texto, y lo que escribe un contacto no puede colar etiquetas.
 
 ## CryptoEngine: el puente entre la cripto pura y la red
 
-`client/src/CryptoEngine.hpp`/`.cpp`. Mantiene la `Identity` propia y un
-mapa `peer -> DoubleRatchet` (`sessions_`) con las conversaciones ya
-establecidas. Cuatro metodos publicos, dos pares:
+`client/src/CryptoEngine.hpp`/`.cpp`. Mantiene la `Identity` de este dispositivo
+y las sesiones Double Ratchet con cada dispositivo ajeno (`DeviceAddress`: usuario
+y numero). No sabe nada de Qt ni de sockets.
 
-- `encryptFirst`/`decryptFirst`: el primer mensaje de una conversacion
-  nueva -- ejecutan X3DH por dentro y dejan la sesion creada.
-- `encryptNext`/`decryptNext`: mensajes siguientes de una sesion que ya
-  existe -- van directos a `DoubleRatchet::encrypt`/`decrypt`.
-
-`MainWindow` decide cual usar mirando `crypto_.hasSession(peer)` antes de
-mandar cualquier cosa (ver `onSendClicked`, `MainWindow.cpp`). Este objeto
-no sabe nada de Qt ni de sockets -- solo cifra/descifra bytes dado un
-nombre de usuario como clave. Es el que hace de "traductor" entre lo que
-llega/sale por `NetworkManager` (bytes+metadatos de protocolo) y lo que
-entiende `crypto/` (bundles, mensajes de ratchet).
+- `startSession`: ejecuta X3DH con un bundle ya comprobado.
+- `encrypt`: los mensajes llevan la cabecera X3DH hasta que el otro contesta, para
+  que pueda leerlos aunque el primero se pierda.
+- `decrypt`: con un mismo dispositivo puede haber varias sesiones (si los dos se
+  escriben por primera vez a la vez, cada uno empieza la suya). Las prueba todas y
+  la que funcione pasa a ser la activa. Si ninguna sirve, lanza sin alterar nada.
+- `renew`: fuerza una sesion nueva cuando la que hay se ha estropeado.
 
 ## MessagePayload: que hay DENTRO del plaintext
 
@@ -113,16 +123,13 @@ framing pequeño e interno (nada que ver con el framing de red) que envuelve
 el plaintext ANTES de cifrarlo:
 
 ```cpp
-enum class PayloadKind : uint8_t { Text = 0, FileMeta = 1, FileChunk = 2, FileEnd = 3 };
+enum class PayloadKind : uint8_t { Text, ..., FileBlobPointer, TextReply, SyncSent, SyncRead, ... };
 ```
 
-`MessagePayload::encodeText("hola")` produce los bytes que de verdad se le
-pasan a `crypto_.encryptNext(...)`; al otro lado, tras descifrar,
-`MessagePayload::decode(plaintext)` dice de que tipo era y da acceso a los
-campos correspondientes (`decoded.text`, `decoded.filename`, `decoded.chunk`...).
-Asi, transferir un archivo reusa exactamente el mismo canal cifrado que un
-mensaje de texto -- para el Double Ratchet y para el servidor, un
-`FileChunk` es indistinguible de cualquier otro blob cifrado.
+`MessagePayload::encodeText("hola")` produce los bytes que se cifran; al otro lado,
+`MessagePayload::decode(plaintext)` dice de que tipo eran y da acceso a sus campos.
+Los tipos `Sync...` solo se aceptan de otro dispositivo de la misma cuenta. Para el
+servidor todos son iguales.
 
 ## Ficha del chat (solo movil)
 
@@ -151,15 +158,16 @@ porque es poco habitual:
    **descifra** (XChaCha20-Poly1305 con esa clave) y el resultado -- una
    base de datos SQLite completa serializada -- se carga con
    `sqlite3_deserialize` **en memoria**. A partir de ahi, todas las
-   consultas (`appendHistoryLine`, `saveSession`, ...) son SQL normal contra
+   consultas (`appendHistoryLine`, `savePeer`, ...) son SQL normal contra
    esa base de datos en RAM.
 3. Tras cada mutacion, `persistToDisk()` vuelve a serializar la base de
    datos entera (`sqlite3_serialize`), la cifra, y la escribe a disco de
    forma atomica (`QSaveFile`: si la escritura falla o se corta, el archivo
    anterior sigue intacto).
 
-Tablas: `identity` (las claves privadas de X3DH), `sessions` (el estado
-serializado de cada `DoubleRatchet`, uno por peer), `history` (cada linea de
+Tablas: `identity` y `account` (las claves de este dispositivo y las de la cuenta),
+`peer_devices` (las sesiones con cada dispositivo ajeno), `contacts` (la clave de
+cuenta conocida de cada contacto), `processed`, `history` (cada linea de
 chat, con `conversation_key` -- username del peer, o id de grupo, o `""`
 para el log de sistema), `unread_counts`, `known_groups` (ver
 [05-grupos.md](05-grupos.md)), `one_time_prekeys` (la mitad PRIVADA de las
@@ -251,3 +259,36 @@ El aspecto es el de una terminal: JetBrains Mono, lineas de barrido, cada
 mensaje como `[hora] nombre>` y color propio para cada lado. El tamaño de
 letra (`ThemeController::textSize`, de 13 a 24) se cambia en Ajustes; los
 controles tactiles miden 48 px como minimo.
+
+## El aspecto del escritorio
+
+Copia el del movil con widgets clasicos:
+
+- `Theme::toQss()` es la unica hoja de estilo. Los widgets piden su papel con
+  propiedades (`role="dim"`, `role="peer"`, `filled`, `flat`) en vez de llevar
+  colores propios, para que cambiar el tema en Ajustes los alcance a todos.
+- `ChatView` (un `QTextEdit`) inserta texto con formato, nunca HTML, y pinta
+  encima la linea de color de cada mensaje y las lineas de barrido.
+- `ConversationDelegate` pinta cada fila de la lista (nombre, ultimo mensaje,
+  hora, sin leer). `text()`, `font()` e `icon()` del elemento se mantienen al
+  dia porque son lo que leen las pruebas y los lectores de pantalla.
+- `ChatText.hpp` tiene lo que ambos clientes deben decidir igual: que es un
+  enlace y que mensajes van bajo la misma cabecera.
+
+Entrar es un solo paso: `startAuth()` conecta y `sendPendingAuth()` registra o
+inicia sesion en cuanto hay conexion. Registrarse inicia sesion a continuacion.
+
+## Usuarios que no existen
+
+`NewChatDialog` (en ambos clientes) no se cierra al pulsar Crear: se pregunta al
+servidor con `LookupUser` y, si el usuario no existe, lo dice el propio dialogo.
+El chat solo se crea con la respuesta afirmativa.
+
+## La huella en el movil
+
+`BiometricHelper.java` guarda la contrasena cifrada con una clave del Keystore
+que exige la huella, junto a la cuenta y el servidor a los que pertenece. Solo
+hay una: la huella entra siempre en esa cuenta, aunque la ultima usada sea otra.
+Al activarla se comprueba contra la sesion abierta, porque una errata se
+guardaria sin mas. Si cambian las huellas del telefono, Android invalida la
+clave y hay que volver a activarla.
