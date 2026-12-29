@@ -137,13 +137,16 @@ Database::Database(const std::string& path) {
       "  used_otpk BLOB"
       ");");
   migrateMailboxSchema();
+  execOrThrow("CREATE INDEX IF NOT EXISTS idx_mailbox_recipient ON mailbox(recipient_id, id);");
 
   execOrThrow(
       "CREATE TABLE IF NOT EXISTS one_time_prekeys ("
       "  id INTEGER PRIMARY KEY AUTOINCREMENT,"
       "  user_id INTEGER NOT NULL REFERENCES users(id),"
-      "  public_key BLOB NOT NULL"
+      "  public_key BLOB NOT NULL,"
+      "  used INTEGER NOT NULL DEFAULT 0"
       ");");
+  migrateOneTimePrekeysSchema();
 
   execOrThrow(
       "CREATE TABLE IF NOT EXISTS groups ("
@@ -190,6 +193,23 @@ void Database::migrateMailboxSchema() {
   if (!columnExists(db_, "mailbox", "used_otpk")) {
     execOrThrow("ALTER TABLE mailbox ADD COLUMN used_otpk BLOB;");
   }
+}
+
+// Bases de datos anteriores a la columna `used`: ademas de anadirla hay que
+// quitar las copias repetidas que dejaba cada login (se republicaba el pool
+// entero sin comprobar nada) antes de poder crear el indice unico.
+void Database::migrateOneTimePrekeysSchema() {
+  if (!columnExists(db_, "one_time_prekeys", "used")) {
+    execOrThrow(
+        "BEGIN;"
+        "ALTER TABLE one_time_prekeys ADD COLUMN used INTEGER NOT NULL DEFAULT 0;"
+        "DELETE FROM one_time_prekeys WHERE id NOT IN "
+        "(SELECT MIN(id) FROM one_time_prekeys GROUP BY user_id, public_key);"
+        "COMMIT;");
+  }
+  execOrThrow(
+      "CREATE UNIQUE INDEX IF NOT EXISTS idx_otpk_user_key "
+      "ON one_time_prekeys(user_id, public_key);");
 }
 
 Database::~Database() {
@@ -259,12 +279,14 @@ int64_t Database::enqueueMessage(const std::string& recipientUsername,
 
   {
     Stmt count(db_,
-              "SELECT COUNT(*) FROM mailbox WHERE recipient_id = "
-              "(SELECT id FROM users WHERE username = ?);");
+              "SELECT COUNT(*), COALESCE(SUM(LENGTH(ciphertext)), 0) FROM mailbox "
+              "WHERE recipient_id = (SELECT id FROM users WHERE username = ?);");
     bindText(count, 1, recipientUsername);
     if (sqlite3_step(count) == SQLITE_ROW &&
-        sqlite3_column_int64(count, 0) >= kMaxPendingMailboxPerRecipient) {
-      throw std::runtime_error("enqueueMessage: buzon de '" + recipientUsername + "' lleno");
+        (sqlite3_column_int64(count, 0) >= kMaxPendingMailboxPerRecipient ||
+         sqlite3_column_int64(count, 1) + static_cast<int64_t>(ciphertext.size()) >
+             kMaxPendingMailboxBytes)) {
+      throw MailboxFullError("enqueueMessage: buzon de '" + recipientUsername + "' lleno");
     }
   }
 
@@ -569,7 +591,7 @@ void Database::addOneTimePrekeys(const std::string& username, const std::vector<
   // invalido.
   int64_t existing = 0;
   {
-    Stmt count(db_, "SELECT COUNT(*) FROM one_time_prekeys WHERE user_id = ?;");
+    Stmt count(db_, "SELECT COUNT(*) FROM one_time_prekeys WHERE user_id = ? AND used = 0;");
     sqlite3_bind_int64(count, 1, userId);
     if (sqlite3_step(count) == SQLITE_ROW) existing = sqlite3_column_int64(count, 0);
   }
@@ -577,13 +599,13 @@ void Database::addOneTimePrekeys(const std::string& username, const std::vector<
   for (const Bytes& pub : publicKeys) {
     if (existing >= kMaxOneTimePrekeysPerUser) break;
 
-    Stmt s(db_, "INSERT INTO one_time_prekeys (user_id, public_key) VALUES (?, ?);");
+    Stmt s(db_, "INSERT OR IGNORE INTO one_time_prekeys (user_id, public_key) VALUES (?, ?);");
     sqlite3_bind_int64(s, 1, userId);
     bindBlob(s, 2, pub);
     if (sqlite3_step(s) != SQLITE_DONE) {
       throw std::runtime_error(std::string("addOneTimePrekeys fallo: ") + sqlite3_errmsg(db_));
     }
-    ++existing;
+    if (sqlite3_changes(db_) > 0) ++existing;  // 0 = ya la teniamos, usada o no
   }
 }
 
@@ -591,21 +613,35 @@ std::optional<Bytes> Database::takeOneTimePrekey(const std::string& username) {
   std::lock_guard<std::mutex> lock(mutex_);
 
   int64_t id;
+  int64_t userId;
   Bytes pub;
   {
     Stmt s(db_,
-          "SELECT o.id, o.public_key FROM one_time_prekeys o "
+          "SELECT o.id, o.public_key, o.user_id FROM one_time_prekeys o "
           "JOIN users u ON u.id = o.user_id "
-          "WHERE u.username = ? ORDER BY o.id ASC LIMIT 1;");
+          "WHERE u.username = ? AND o.used = 0 ORDER BY o.id ASC LIMIT 1;");
     bindText(s, 1, username);
     if (sqlite3_step(s) != SQLITE_ROW) return std::nullopt;
     id = sqlite3_column_int64(s, 0);
     pub = columnBlob(s, 1);
+    userId = sqlite3_column_int64(s, 2);
   }
 
-  Stmt del(db_, "DELETE FROM one_time_prekeys WHERE id = ?;");
-  sqlite3_bind_int64(del, 1, id);
-  if (sqlite3_step(del) != SQLITE_DONE) {
+  {
+    Stmt mark(db_, "UPDATE one_time_prekeys SET used = 1 WHERE id = ?;");
+    sqlite3_bind_int64(mark, 1, id);
+    if (sqlite3_step(mark) != SQLITE_DONE) {
+      throw std::runtime_error(std::string("takeOneTimePrekey fallo: ") + sqlite3_errmsg(db_));
+    }
+  }
+
+  Stmt prune(db_,
+            "DELETE FROM one_time_prekeys WHERE user_id = ?1 AND used = 1 AND id <= "
+            "(SELECT id FROM one_time_prekeys WHERE user_id = ?1 AND used = 1 "
+            "ORDER BY id DESC LIMIT 1 OFFSET ?2);");
+  sqlite3_bind_int64(prune, 1, userId);
+  sqlite3_bind_int64(prune, 2, kMaxUsedOneTimePrekeysPerUser);
+  if (sqlite3_step(prune) != SQLITE_DONE) {
     throw std::runtime_error(std::string("takeOneTimePrekey fallo: ") + sqlite3_errmsg(db_));
   }
   return pub;

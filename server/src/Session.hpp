@@ -5,6 +5,7 @@
 
 #include <chrono>
 #include <deque>
+#include <fstream>
 #include <memory>
 #include <string>
 
@@ -31,8 +32,16 @@ class Session : public std::enable_shared_from_this<Session> {
   // internamente se postea al strand del socket.
   void deliver(templar::proto::MsgType type, const templar::proto::Bytes& payload);
 
+  // Envia un blob ya abierto fragmento a fragmento (BlobData... BlobEnd),
+  // leyendo del disco solo a medida que el cliente va recibiendo: nunca hay
+  // mas de kDownloadWindow fragmentos en memoria. Solo desde el strand de la
+  // sesion (es decir, desde Router::handleFrame). Devuelve false si esta
+  // sesion ya tiene demasiadas descargas en curso.
+  bool sendBlob(std::string blobId, std::ifstream file);
+
   void setUsername(std::string username) {
     username_ = std::move(username);
+    parser_.setMaxFrameSize(kMaxFrameLoggedIn);
     // Login/registro exitosos son las dos unicas llamadas a esto -- cancela
     // el vigilante de kPreAuthTimeout (ver watchPreAuthTimeout), que ya no
     // hace falta una vez la sesion esta autenticada.
@@ -70,12 +79,38 @@ class Session : public std::enable_shared_from_this<Session> {
   // Solo se llama desde el strand del socket, nunca hace falta un mutex.
   void doWrite();
 
+  // Encola un frame ya montado (solo desde el strand) y corta la conexion si
+  // el cliente acumula demasiado sin leer.
+  void enqueueFrame(std::shared_ptr<templar::proto::Bytes> frame);
+  // Rellena la cola con fragmentos de la descarga en curso, si hay hueco.
+  void pumpDownloads();
+
+  // Antes del login solo son legitimos Register/Login, de unos cientos de
+  // bytes: sin un tope propio, cada conexion anonima podia hacer que se le
+  // reservaran 16 MB. Despues, lo mayor es un mensaje de 1 MB
+  // (kMaxChatMessageBytes en Router.cpp) mas su cabecera.
+  static constexpr uint32_t kMaxFramePreAuth = 64 * 1024;
+  static constexpr uint32_t kMaxFrameLoggedIn = 2 * 1024 * 1024;
+  // Bytes pendientes de enviar a un cliente que no lee. Por encima de lo que
+  // puede ocupar un buzon entero (Database::kMaxPendingMailboxBytes).
+  static constexpr size_t kMaxQueuedBytes = 24 * 1024 * 1024;
+  static constexpr size_t kDownloadWindow = 4;
+  static constexpr size_t kMaxDownloads = 4;
+
+  struct Download {
+    std::string blobId;
+    std::ifstream file;
+  };
+
   SslStream socket_;
   Router& router_;
   templar::proto::FrameParser parser_;
   std::string username_;
   std::string remoteAddress_;
   std::deque<std::shared_ptr<templar::proto::Bytes>> writeQueue_;
+  size_t queuedBytes_ = 0;
+  bool closed_ = false;  // no encolar nada mas: la conexion ya se esta cerrando
+  std::deque<Download> downloads_;
   boost::asio::steady_timer preAuthTimer_;
 };
 

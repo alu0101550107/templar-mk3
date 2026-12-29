@@ -5,6 +5,7 @@
 #include <mutex>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <vector>
 
 #include "BlobStore.hpp"
@@ -149,7 +150,12 @@ class Router {
   // Suscripciones de presencia: solo en memoria, se pierden al desconectar
   // -- no hay ningun concepto de "lista de contactos" persistente en el
   // servidor, a proposito.
-  std::unordered_multimap<std::string, std::weak_ptr<Session>> presenceSubscribers_;
+  // Indexadas en los dos sentidos: por usuario observado (para avisar) y por
+  // sesion (para borrarlas todas al desconectar y poder acotarlas).
+  static constexpr size_t kMaxPresenceSubscriptions = 2000;
+  std::unordered_map<std::string, std::unordered_map<const Session*, std::weak_ptr<Session>>>
+      presenceSubscribers_;
+  std::unordered_map<const Session*, std::unordered_set<std::string>> presenceTargets_;
 };
 
 }  // namespace templar::server

@@ -4,6 +4,7 @@
 
 #include <mutex>
 #include <optional>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,13 @@ using templar::proto::Bytes;
 // serializan con un mutex propio: para el volumen de un chat de grupo
 // pequeño es más que suficiente y evita la complejidad de un hilo dedicado
 // a DB (que sí valdría la pena si esto creciera mucho).
+// El buzon del destinatario ya tiene demasiados mensajes (o bytes) sin
+// entregar -- tipo propio para que Router pueda avisar al emisor.
+class MailboxFullError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 class Database {
  public:
   explicit Database(const std::string& path);
@@ -149,9 +157,11 @@ class Database {
 
   // --- One-time prekeys (X3DH) ---
   // Solo se guarda la parte publica -- la privada nunca sale del cliente
-  // que la genero. Cada fila se entrega como mucho una vez (takeOneTimePrekey
-  // la borra al leerla) para que la propiedad de "un solo uso" de X3DH sea
-  // real tambien desde el punto de vista del servidor.
+  // que la genero. Cada clave se entrega como mucho una vez:
+  // takeOneTimePrekey la marca como usada en vez de borrarla, porque el
+  // cliente republica todo su pool en cada login y una clave borrada
+  // volveria a entrar y se entregaria dos veces (el segundo en usarla
+  // perdia su primer mensaje: el destinatario ya habia gastado la privada).
   void addOneTimePrekeys(const std::string& username, const std::vector<Bytes>& publicKeys);
   std::optional<Bytes> takeOneTimePrekey(const std::string& username);
 
@@ -173,6 +183,7 @@ class Database {
  private:
   void execOrThrow(const char* sql);
   void migrateMailboxSchema();
+  void migrateOneTimePrekeysSchema();
 
   // Topes de filas pendientes por destinatario -- generosos para
   // acumulacion offline real (alguien desconectado dias), acotados para
@@ -180,12 +191,18 @@ class Database {
   // buzon/las invitaciones de otra persona. Ver enqueueMessage/
   // enqueueGroupInvite.
   static constexpr int64_t kMaxPendingMailboxPerRecipient = 300;
+  // Y en bytes: 300 mensajes del tamano maximo (1 MB) serian 300 MB que
+  // habria que cargar en memoria en cada login de ese destinatario.
+  static constexpr int64_t kMaxPendingMailboxBytes = 16 * 1024 * 1024;
   static constexpr int64_t kMaxPendingInvitesPerRecipient = 50;
   // Tope total (no por llamada -- eso ya lo limita handlePublishOtpk en
   // Router) de one-time prekeys guardadas por usuario, para que nadie
   // pueda llenar el almacenamiento del servidor llamando PublishOtpk en
   // bucle sin fin. Ver addOneTimePrekeys.
   static constexpr int64_t kMaxOneTimePrekeysPerUser = 500;
+  // Claves ya entregadas que se recuerdan por usuario (las mas recientes).
+  // Muy por encima del pool que un cliente conserva y puede republicar (20).
+  static constexpr int64_t kMaxUsedOneTimePrekeysPerUser = 2000;
 
   sqlite3* db_ = nullptr;
   std::mutex mutex_;

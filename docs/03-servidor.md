@@ -135,7 +135,9 @@ Tablas relevantes (ver el `CREATE TABLE` en el constructor):
   lo que permite mandarle un mensaje a alguien desconectado: se queda aqui
   hasta que se conecte (`flushMailbox`, en `Router`).
 - `one_time_prekeys`: pool de OTPK publicas por usuario, cada una se
-  entrega como mucho una vez (`takeOneTimePrekey` la borra al leerla).
+  entrega como mucho una vez (`takeOneTimePrekey` la marca como
+  usada, no la borra: el cliente republica su pool en cada login y volveria a
+  entrar).
 - `groups`/`group_members`/`group_invites`: ver [05-grupos.md](05-grupos.md).
 
 ## Router: la logica de aplicacion
@@ -211,6 +213,26 @@ login/registro exitoso. Sin este mecanismo, alguien podria abrir conexiones
 sin fin sin autenticarse nunca, cada una ocupando un socket/`Session`
 indefinidamente.
 
+### Limites de memoria por conexion
+
+- **Tamaño de frame**: 64 KB antes del login (solo hacen falta
+  `Register`/`Login`) y 2 MB despues, en vez de los 16 MB generales del
+  protocolo (`FrameParser::setMaxFrameSize`).
+- **Descargas**: `Session::sendBlob` lee el archivo a medida que el cliente
+  recibe, con 4 fragmentos en memoria como mucho, y admite 4 descargas en
+  cola por sesion.
+- **Clientes que no leen**: con mas de 24 MB pendientes de enviar se cierra
+  la conexion (`kMaxQueuedBytes`).
+- **Presencia**: 2000 suscripciones por sesion, sin repetidas, y se borran al
+  desconectar.
+
+### Texto de clientes en el log
+
+Todo lo que venga de un cliente pasa por `logSafe()` (`LogSafe.hpp`) antes de
+escribirse: sin eso, un salto de linea en un nombre permitia falsificar un
+"Login fallido desde <IP>" y que fail2ban baneara a un tercero. Los nombres
+nuevos con caracteres de control se rechazan en el registro.
+
 ### Cuotas de almacenamiento
 
 - **Blobs de archivo**: ademas del limite por blob (`kMaxBlobBytes`, 200 MB),
@@ -222,7 +244,7 @@ indefinidamente.
 - **Buzon e invitaciones pendientes**: `Database::enqueueMessage`/
   `enqueueGroupInvite` comprueban cuantas filas ya tiene pendientes ese
   destinatario antes de insertar una mas (`kMaxPendingMailboxPerRecipient`
-  300, `kMaxPendingInvitesPerRecipient` 50) -- sin esto, una cuenta legitima
+  300 y `kMaxPendingMailboxBytes` 16 MB, `kMaxPendingInvitesPerRecipient` 50) -- sin esto, una cuenta legitima
   (o comprometida) podria llenar sin limite el buzon de otra persona.
   `handleSendMsg`/`handleSendGroupMsg` tambien acotan el tamaño de un
   mensaje individual (`kMaxChatMessageBytes`, 1 MB) para que ese tope de
@@ -231,6 +253,9 @@ indefinidamente.
   200 claves, pero nada impedia llamarlo en bucle sin fin -- `addOneTimePrekeys`
   ahora tambien acota el total acumulado por usuario (`kMaxOneTimePrekeysPerUser`,
   500), descartando en silencio lo que sobre.
+
+Cuando un mensaje no cabe en el buzon, el emisor recibe un `GroupErr` con
+contexto `envio` (reusado porque los clientes ya publicados lo muestran).
 
 ## TLS: por que y como
 

@@ -28,7 +28,7 @@ std::optional<Frame> FrameParser::next() {
   uint32_t innerLen = (uint32_t(buf_[0]) << 24) | (uint32_t(buf_[1]) << 16) |
                        (uint32_t(buf_[2]) << 8) | uint32_t(buf_[3]);
 
-  if (innerLen == 0 || innerLen > kMaxFrameSize) {
+  if (innerLen == 0 || innerLen > maxFrameSize_) {
     throw std::runtime_error(
         "FrameParser: longitud de frame invalida (posible corrupcion o intento de DoS)");
   }

@@ -90,7 +90,10 @@ enum class MsgType : uint8_t {
   // str name, str adminUsername, u32 memberCount, memberCount * str.
   MyGroups = 27,
   // Servidor -> cliente: fallo generico en una operacion de grupo (crear,
-  // invitar, expulsar). str context (p.ej. "invite"), str message.
+  // invitar, expulsar). str context (p.ej. "invite"), str message. Tambien
+  // con context "envio" cuando un SendMsg/SendGroupMsg no se pudo encolar
+  // (p.ej. buzon del destinatario lleno): se reusa este tipo porque los
+  // clientes ya publicados saben mostrarlo.
   GroupErr = 28,
   // Cliente -> servidor: str groupId. Cualquier miembro puede salir,
   // incluido el admin -- si el admin sale y quedan mas miembros, se
@@ -177,6 +180,11 @@ Bytes encodeFrame(MsgType type, const Bytes& payload);
 // Se usa igual en el servidor (Boost.Asio) y en el cliente (QTcpSocket).
 class FrameParser {
  public:
+  // Tope de longitud aceptado, kMaxFrameSize salvo que se pida menos (el
+  // servidor usa uno mucho menor, sobre todo antes del login -- ver
+  // Session.hpp). Se aplica a los frames que se extraigan a partir de ahora.
+  void setMaxFrameSize(uint32_t maxFrameSize) { maxFrameSize_ = maxFrameSize; }
+
   void feed(const uint8_t* data, size_t len);
   void feed(const Bytes& data) { feed(data.data(), data.size()); }
 
@@ -187,6 +195,7 @@ class FrameParser {
 
  private:
   Bytes buf_;
+  uint32_t maxFrameSize_ = kMaxFrameSize;
 };
 
 }  // namespace templar::proto

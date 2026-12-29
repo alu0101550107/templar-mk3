@@ -8,6 +8,7 @@
 #include <iostream>
 #include <vector>
 
+#include "LogSafe.hpp"
 #include "Session.hpp"
 #include "templar/crypto/Identity.hpp"
 
@@ -22,6 +23,18 @@ namespace {
 // acerca a esto -- ver el comentario junto a su uso en handleSendMsg/
 // handleSendGroupMsg.
 constexpr size_t kMaxChatMessageBytes = 1024 * 1024;
+
+// Tope de lo que se vuelca del buzon en un login. Solo puede superarse con
+// un buzon anterior a Database::kMaxPendingMailboxBytes; el resto sigue en
+// la BD y sale en los siguientes logins.
+constexpr size_t kMaxMailboxFlushBytes = 16 * 1024 * 1024;
+
+constexpr size_t kMaxUsernameBytes = 64;
+
+bool hasControlChars(const std::string& text) {
+  return std::any_of(text.begin(), text.end(),
+                     [](unsigned char c) { return c < 0x20 || c == 0x7f; });
+}
 
 void sendErr(const std::shared_ptr<Session>& session, MsgType type, const std::string& reason) {
   Writer w;
@@ -110,7 +123,8 @@ void Router::handleFrame(const std::shared_ptr<Session>& session, MsgType type,
     }
   } catch (const std::exception& e) {
     std::cerr << "[Router] Error procesando frame de '"
-              << (session->username().empty() ? "?" : session->username()) << "': " << e.what()
+              << (session->username().empty() ? "?" : logSafe(session->username()))
+              << "': " << logSafe(e.what())
               << "\n";
   }
 }
@@ -169,7 +183,8 @@ void Router::handleRegister(const std::shared_ptr<Session>& session, const Bytes
   Bytes signedPrekeyPub = r.blob();
   Bytes signedPrekeySig = r.blob();
 
-  if (username.empty() || username.size() > 64 || password.size() < 8 ||
+  if (username.empty() || username.size() > kMaxUsernameBytes ||
+      hasControlChars(username) || password.size() < 8 ||
       identityPkX25519.size() != crypto_box_PUBLICKEYBYTES ||
       identityPkEd25519.size() != crypto_sign_PUBLICKEYBYTES ||
       signedPrekeyPub.size() != crypto_box_PUBLICKEYBYTES ||
@@ -353,7 +368,10 @@ void Router::handleSendMsg(const std::shared_ptr<Session>& session, const Bytes&
   // limite, alguien podria usar SendMsg como canal alternativo para volcar
   // hasta 16 MiB (el tope de un frame entero) por mensaje en el buzon de
   // una victima, sin pasar por BlobStore ni su propio limite de tamano.
-  if (ciphertext.size() > kMaxChatMessageBytes) return;
+  if (ciphertext.size() > kMaxChatMessageBytes) {
+    sendGroupErr(session, "envio", "Mensaje no enviado: es demasiado largo.");
+    return;
+  }
 
   relayEncryptedMessage(session, recipient, isFirst, senderIdentityPkX25519, senderEphemeralPk,
                         ciphertext, "", usedOneTimePrekeyPub);
@@ -371,19 +389,22 @@ void Router::handleSendGroupMsg(const std::shared_ptr<Session>& session, const B
   Bytes ciphertext = r.blob();
   Bytes usedOneTimePrekeyPub = r.blob();
 
-  if (ciphertext.size() > kMaxChatMessageBytes) return;
+  if (ciphertext.size() > kMaxChatMessageBytes) {
+    sendGroupErr(session, "envio", "Mensaje no enviado: es demasiado largo.");
+    return;
+  }
 
   // Autorizacion server-side: tanto quien manda como el destinatario deben
   // ser miembros actuales del grupo. El cliente hace un envio (fan-out) por
   // cada miembro, pero es el servidor quien decide si eso es legitimo.
   if (!db_.isGroupMember(groupId, session->username())) {
-    std::cerr << "[Router] SendGroupMsg: '" << session->username() << "' no es miembro de '"
-              << groupId << "'\n";
+    std::cerr << "[Router] SendGroupMsg: '" << logSafe(session->username())
+              << "' no es miembro de '" << logSafe(groupId) << "'\n";
     return;
   }
   if (!db_.isGroupMember(groupId, recipient)) {
-    std::cerr << "[Router] SendGroupMsg: destinatario '" << recipient << "' no es miembro de '"
-              << groupId << "'\n";
+    std::cerr << "[Router] SendGroupMsg: destinatario '" << logSafe(recipient)
+              << "' no es miembro de '" << logSafe(groupId) << "'\n";
     return;
   }
 
@@ -408,9 +429,17 @@ void Router::relayEncryptedMessage(const std::shared_ptr<Session>& session,
     mailboxId = db_.enqueueMessage(recipient, session->username(), isFirst, senderIdentityPkX25519,
                                    senderEphemeralPk, ciphertext, sentAt, groupId,
                                    usedOneTimePrekeyPub);
+  } catch (const MailboxFullError& e) {
+    std::cerr << "[Router] " << logSafe(e.what()) << "\n";
+    // Sin este aviso el emisor veia su mensaje como enviado y se perdia.
+    sendGroupErr(session, "envio",
+                 "Mensaje NO entregado a '" + recipient +
+                     "': tiene demasiados mensajes pendientes. Prueba cuando se haya conectado.");
+    return;
   } catch (const std::exception& e) {
     std::cerr << "[Router] " << (groupId.empty() ? "SendMsg" : "SendGroupMsg")
-              << " fallo: " << e.what() << "\n";
+              << " fallo: " << logSafe(e.what()) << "\n";
+    sendGroupErr(session, "envio", "Mensaje NO entregado a '" + recipient + "'.");
     return;
   }
 
@@ -439,11 +468,15 @@ void Router::handleSubscribePresence(const std::shared_ptr<Session>& session, co
 
   Reader r(payload);
   std::string target = r.str();
+  if (target.size() > kMaxUsernameBytes) return;
 
   bool isOnline;
   {
     std::lock_guard<std::mutex> lock(onlineMutex_);
-    presenceSubscribers_.emplace(target, session);
+    auto& targets = presenceTargets_[session.get()];
+    if (targets.size() < kMaxPresenceSubscriptions && targets.insert(target).second) {
+      presenceSubscribers_[target][session.get()] = session;
+    }
     auto it = online_.find(target);
     isOnline = it != online_.end() && it->second.lock() != nullptr;
   }
@@ -461,13 +494,11 @@ void Router::notifyPresenceSubscribers(const std::string& username, bool isOnlin
   Bytes payload = w.take();
 
   std::lock_guard<std::mutex> lock(onlineMutex_);
-  auto range = presenceSubscribers_.equal_range(username);
-  for (auto it = range.first; it != range.second;) {
-    if (auto subscriber = it->second.lock()) {
+  auto it = presenceSubscribers_.find(username);
+  if (it == presenceSubscribers_.end()) return;
+  for (const auto& [_, weakSession] : it->second) {
+    if (auto subscriber = weakSession.lock()) {
       subscriber->deliver(MsgType::PresenceUpdate, payload);
-      ++it;
-    } else {
-      it = presenceSubscribers_.erase(it);  // poda suscripciones cuyo Session ya murio
     }
   }
 }
@@ -481,7 +512,10 @@ void Router::handleAck(const std::shared_ptr<Session>& session, const Bytes& pay
 }
 
 void Router::flushMailbox(const std::shared_ptr<Session>& session) {
+  size_t flushed = 0;
   for (const auto& row : db_.fetchPending(session->username())) {
+    flushed += row.ciphertext.size();
+    if (flushed > kMaxMailboxFlushBytes) break;
     Writer w;
     w.u32(static_cast<uint32_t>(row.id));
     if (!row.groupId.empty()) w.str(row.groupId);
@@ -756,7 +790,7 @@ void Router::handleUploadBlobChunk(const std::shared_ptr<Session>& session, cons
     // rechazado no es motivo para colgar la conexion, y UploadBlobEnd (que
     // si tiene su propio error) es donde el cliente se entera de que algo
     // fue mal en general.
-    std::cerr << "[Router] UploadBlobChunk fallo: " << e.what() << "\n";
+    std::cerr << "[Router] UploadBlobChunk fallo: " << logSafe(e.what()) << "\n";
   }
 }
 
@@ -793,39 +827,12 @@ void Router::handleDownloadBlob(const std::shared_ptr<Session>& session, const B
     return;
   }
 
-  // Lectura y envio sincronos, fragmento a fragmento -- igual de simple
-  // que el resto del servidor (nada de hilos dedicados ni E/S asincrona
-  // de disco); para el volumen que se espera aqui (chat de grupo pequeno,
-  // no un servicio de archivos de verdad) es mas que suficiente.
-  //
-  // Cada fragmento se releee respetando el prefijo de longitud que escribio
-  // BlobStore::appendChunk -- NO en trozos de tamano fijo, porque cada
-  // fragmento es un "mensaje" independiente de crypto_secretstream en el
-  // cliente, y su pull() exige recibir exactamente los mismos limites que
-  // uso el push() original (ver el comentario de appendChunk).
-  while (in) {
-    unsigned char lenBuf[4];
-    in.read(reinterpret_cast<char*>(lenBuf), 4);
-    if (in.gcount() == 0) break;  // fin de archivo limpio, entre fragmentos
-    if (in.gcount() != 4) break;  // archivo truncado a mitad de un prefijo
-    uint32_t chunkLen = (uint32_t(lenBuf[0]) << 24) | (uint32_t(lenBuf[1]) << 16) |
-                        (uint32_t(lenBuf[2]) << 8) | uint32_t(lenBuf[3]);
-
-    Bytes chunk(chunkLen);
-    if (chunkLen > 0) {
-      in.read(reinterpret_cast<char*>(chunk.data()), static_cast<std::streamsize>(chunkLen));
-      if (static_cast<uint32_t>(in.gcount()) != chunkLen) break;  // truncado a mitad de fragmento
-    }
-
+  if (!session->sendBlob(blobId, std::move(in))) {
     Writer w;
     w.str(blobId);
-    w.blob(chunk);
-    session->deliver(MsgType::BlobData, w.take());
+    w.str("Demasiadas descargas a la vez, espera a que termine alguna.");
+    session->deliver(MsgType::BlobNotFound, w.take());
   }
-
-  Writer end;
-  end.str(blobId);
-  session->deliver(MsgType::BlobEnd, end.take());
 }
 
 void Router::onDisconnect(const std::shared_ptr<Session>& session) {
@@ -838,6 +845,17 @@ void Router::onDisconnect(const std::shared_ptr<Session>& session) {
     auto it = online_.find(session->username());
     if (it != online_.end() && it->second.lock() == session) {
       online_.erase(it);
+    }
+
+    auto targets = presenceTargets_.find(session.get());
+    if (targets != presenceTargets_.end()) {
+      for (const auto& target : targets->second) {
+        auto subs = presenceSubscribers_.find(target);
+        if (subs == presenceSubscribers_.end()) continue;
+        subs->second.erase(session.get());
+        if (subs->second.empty()) presenceSubscribers_.erase(subs);
+      }
+      presenceTargets_.erase(targets);
     }
   }
   notifyPresenceSubscribers(session->username(), false);

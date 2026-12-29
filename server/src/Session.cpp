@@ -2,6 +2,7 @@
 
 #include <iostream>
 
+#include "LogSafe.hpp"
 #include "Router.hpp"
 
 namespace templar::server {
@@ -13,7 +14,9 @@ Session::Session(SslStream socket, Router& router, std::string remoteAddress)
     : socket_(std::move(socket)),
       router_(router),
       remoteAddress_(std::move(remoteAddress)),
-      preAuthTimer_(socket_.get_executor()) {}
+      preAuthTimer_(socket_.get_executor()) {
+  parser_.setMaxFrameSize(kMaxFramePreAuth);
+}
 
 void Session::start() {
   preAuthTimer_.expires_after(kPreAuthTimeout);
@@ -40,15 +43,73 @@ void Session::deliver(MsgType type, const Bytes& payload) {
   auto self = shared_from_this();
   auto frame = std::make_shared<Bytes>(encodeFrame(type, payload));
 
-  asio::post(socket_.get_executor(), [self, frame] {
-    bool writeInProgress = !self->writeQueue_.empty();
-    self->writeQueue_.push_back(frame);
-    // Si ya habia algo en la cola, esa escritura en curso continuara sola
-    // (ver el completion handler de doWrite) hasta llegar a este frame.
-    if (!writeInProgress) {
-      self->doWrite();
+  asio::post(socket_.get_executor(), [self, frame] { self->enqueueFrame(frame); });
+}
+
+void Session::enqueueFrame(std::shared_ptr<Bytes> frame) {
+  if (closed_) return;
+
+  if (queuedBytes_ + frame->size() > kMaxQueuedBytes) {
+    std::cerr << "[Sesion] '" << logSafe(username_)
+              << "' no lee lo que se le envia, se cierra la conexion.\n";
+    closed_ = true;
+    // La cola no se vacia aqui: async_write puede estar usando el primer
+    // elemento. Lo hace su completion handler, al que este close() despierta.
+    boost::system::error_code ec;
+    socket_.lowest_layer().close(ec);
+    return;
+  }
+
+  bool writeInProgress = !writeQueue_.empty();
+  queuedBytes_ += frame->size();
+  writeQueue_.push_back(std::move(frame));
+  // Si ya habia algo en la cola, esa escritura en curso continuara sola
+  // (ver el completion handler de doWrite) hasta llegar a este frame.
+  if (!writeInProgress) doWrite();
+}
+
+bool Session::sendBlob(std::string blobId, std::ifstream file) {
+  if (downloads_.size() >= kMaxDownloads) return false;
+  downloads_.push_back(Download{std::move(blobId), std::move(file)});
+  pumpDownloads();
+  return true;
+}
+
+// Cada fragmento se relee respetando el prefijo de longitud que escribio
+// BlobStore::appendChunk -- NO en trozos de tamano fijo, porque cada
+// fragmento es un "mensaje" independiente de crypto_secretstream en el
+// cliente, y su pull() exige recibir exactamente los mismos limites que uso
+// el push() original (ver el comentario de appendChunk).
+void Session::pumpDownloads() {
+  while (!closed_ && !downloads_.empty() && writeQueue_.size() < kDownloadWindow) {
+    Download& d = downloads_.front();
+
+    Bytes chunk;
+    bool haveChunk = false;
+    unsigned char lenBuf[4];
+    if (d.file.read(reinterpret_cast<char*>(lenBuf), 4)) {
+      uint32_t chunkLen = (uint32_t(lenBuf[0]) << 24) | (uint32_t(lenBuf[1]) << 16) |
+                          (uint32_t(lenBuf[2]) << 8) | uint32_t(lenBuf[3]);
+      if (chunkLen <= kMaxFrameSize) {
+        chunk.resize(chunkLen);
+        haveChunk = chunkLen == 0 ||
+                    static_cast<bool>(d.file.read(reinterpret_cast<char*>(chunk.data()),
+                                                  static_cast<std::streamsize>(chunkLen)));
+      }
     }
-  });
+
+    Writer w;
+    w.str(d.blobId);
+    if (haveChunk) {
+      w.blob(chunk);
+    } else {
+      // Fin de archivo, o truncado a mitad de un fragmento: el cliente
+      // distingue ambos casos porque solo el ultimo lleva TAG_FINAL.
+      downloads_.pop_front();
+    }
+    enqueueFrame(std::make_shared<Bytes>(
+        encodeFrame(haveChunk ? MsgType::BlobData : MsgType::BlobEnd, w.take())));
+  }
 }
 
 void Session::doWrite() {
@@ -59,12 +120,18 @@ void Session::doWrite() {
         if (ec) {
           // El bucle de lectura (run()) descubrira el mismo fallo al
           // intentar leer y cerrara la sesion; no hace falta duplicarlo.
+          self->closed_ = true;
+          self->writeQueue_.clear();
+          self->queuedBytes_ = 0;
+          self->downloads_.clear();
           return;
         }
+        self->queuedBytes_ -= self->writeQueue_.front()->size();
         self->writeQueue_.pop_front();
         if (!self->writeQueue_.empty()) {
           self->doWrite();
         }
+        self->pumpDownloads();
       });
 }
 
@@ -80,7 +147,7 @@ asio::awaitable<void> Session::run() {
       }
     }
   } catch (const std::exception& e) {
-    std::cerr << "[Sesion] Conexion cerrada ('" << (username_.empty() ? "sin login" : username_)
+    std::cerr << "[Sesion] Conexion cerrada ('" << (username_.empty() ? "sin login" : logSafe(username_))
               << "'): " << e.what() << "\n";
   }
 
